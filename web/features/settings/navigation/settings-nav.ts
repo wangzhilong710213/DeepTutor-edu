@@ -96,6 +96,10 @@ export function isSettingsCategoryVisible(
   category: SettingsCategory,
   access: SettingsAccess,
 ): boolean {
+  // Learning-restricted accounts: the backend surface gate 403s every
+  // /api/settings endpoint but the self-service learner profile, so only
+  // that category is reachable — everything else would error per-section.
+  if (access.restrictedLearner && !category.learnerOnly) return false;
   if (category.learnerOnly && !access.showLearnerOnly) return false;
   if (category.guardianOnly && !access.showGuardianOnly) return false;
   return (

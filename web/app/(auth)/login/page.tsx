@@ -167,7 +167,7 @@ function LoginPageContent() {
       </p>
 
       <p className="mt-3 text-center text-xs text-[var(--muted-foreground)]">
-        {t("DeepTutor · Agent-Native Learning")}
+        {t("Aimentor.me · Agent-Native Learning")}
       </p>
     </div>
   );

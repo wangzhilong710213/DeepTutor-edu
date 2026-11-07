@@ -169,7 +169,14 @@ async def _run_update_l2(
     if not new_entities:
         # Still persist a fresh meta so the "last_update_at" timestamp
         # moves; this signals "we checked, nothing new".
-        save_l2_meta(surface, seen_entity_refs=seen_now)
+        #
+        # Guard: only when there is no "debt" (every live entity is already
+        # in the stored seen-set). If a prior run left entities seen without
+        # having produced facts, saving ``seen_now`` here would permanently
+        # lock them out of future updates (the no_new_input path would
+        # re-advance the same cursor forever) — same principle as line 319.
+        if seen_now <= meta.seen_entity_refs:
+            save_l2_meta(surface, seen_entity_refs=seen_now)
         # Even when no facts were added we still run merge — the doc may
         # be in the legacy entry-keyed footnote layout and the user
         # expects "click update" to clean it up.
@@ -309,7 +316,15 @@ async def _run_update_l2(
             },
         )
 
-    save_l2_meta(surface, seen_entity_refs=seen_now)
+    # Advance the meta cursor only when we actually produced facts. If the
+    # LLM returned zero facts this round (parse failure, all refs dropped,
+    # or ``{"facts": []}``), the inputs were NOT truly digested — pushing
+    # ``seen_entity_refs`` to ``seen_now`` would mark them consumed and the
+    # next update would early-exit forever, permanently losing the chance
+    # to synthesise them. Keep the old ``meta.seen_entity_refs`` instead so
+    # the next run retries the same batch.
+    if facts_added > 0:
+        save_l2_meta(surface, seen_entity_refs=seen_now)
 
     await emit(
         on_event,
@@ -318,6 +333,7 @@ async def _run_update_l2(
             "facts_added": facts_added,
             "refs_dropped": refs_dropped,
             "chunks_processed": len(chunks),
+            "meta_advanced": facts_added > 0,
             "auto_dedup": settings.dedup.auto_after_update,
         },
     )
@@ -400,7 +416,15 @@ async def _run_update_l3(
     )
 
     if new_count == 0:
-        save_l3_meta(slot, seen_l2_entry_ids=seen_now)
+        # Guard: only when there is no "debt" (every live L2 entry is
+        # already in the stored seen-set). If a prior 0-fact run left
+        # entries unconsumed, re-saving the full cursor would lock them
+        # out of future updates permanently — same principle as line 560.
+        for surface, ids in seen_now.items():
+            if not ids <= meta.seen_l2_entry_ids.get(surface, set()):
+                break
+        else:
+            save_l3_meta(slot, seen_l2_entry_ids=seen_now)
         if settings.merge.auto_after_update:
             from deeptutor.services.memory.consolidator.modes.merge import run_merge
 
@@ -540,7 +564,16 @@ async def _run_update_l3(
             },
         )
 
-    save_l3_meta(slot, seen_l2_entry_ids=seen_now)
+    # Advance the meta cursor only when we actually produced facts. If the
+    # LLM returned zero facts this round (parse failure, all refs dropped,
+    # or ``{"facts": []}``), the inputs were NOT truly digested — pushing
+    # ``seen_l2_entry_ids`` to ``seen_now`` would mark the whole batch
+    # consumed and the next update would early-exit forever, leaving this
+    # slot permanently empty (e.g. ``profile.md`` never created). Keep the
+    # previous ``meta.seen_l2_entry_ids`` so the next run retries.
+    if facts_added > 0:
+        save_l3_meta(slot, seen_l2_entry_ids=seen_now)
+
     await emit(
         on_event,
         {
@@ -548,6 +581,7 @@ async def _run_update_l3(
             "facts_added": facts_added,
             "refs_dropped": refs_dropped,
             "chunks_processed": len(chunks),
+            "meta_advanced": facts_added > 0,
             "auto_dedup": settings.dedup.auto_after_update,
         },
     )

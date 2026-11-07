@@ -1,5 +1,5 @@
 {
-  "fingerprint": "285d95435b3172ac6f6e0be5f8b9eda1593a68f3368f5c1be3fea15748c1bbd3",
+  "fingerprint": "15d09e4c7785899f0fce0557fb80b48a4b12f89ce1be54e435d6973c6222c3ab",
   "routers": {
     "deeptutor.api.routers.auth:router": [
       {
@@ -237,6 +237,14 @@
       {
         "path": "/users/{username}/role",
         "name": "update_user_role",
+        "kind": "http",
+        "methods": [
+          "PUT"
+        ]
+      },
+      {
+        "path": "/users/{username}/edu-role",
+        "name": "update_user_edu_role",
         "kind": "http",
         "methods": [
           "PUT"
@@ -959,6 +967,14 @@
         "kind": "http",
         "methods": [
           "GET"
+        ]
+      },
+      {
+        "path": "/knowledge-bases/{kb_name}/versions/{version_name}/repair",
+        "name": "repair_version_knowledge_base",
+        "kind": "http",
+        "methods": [
+          "POST"
         ]
       },
       {

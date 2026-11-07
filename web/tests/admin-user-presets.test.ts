@@ -27,10 +27,13 @@ test("admin user creation sends the selected preset", () => {
     adminApi,
     /export type AccountPreset = "standard" \| "learner" \| "custom"/,
   );
+  // Edu extension widened the payload: preset stays required, edu_role and
+  // real_name are conditional spreads.
   assert.match(
     adminApi,
-    /body: JSON\.stringify\(\{ username, password, preset \}\)/,
+    /body: JSON\.stringify\(\{\s*username,\s*password,\s*preset,/,
   );
+  assert.match(adminApi, /\.\.\.\(eduRole \? \{ edu_role: eduRole \} : \{\}\)/);
   assert.match(usersPage, /\["standard", "learner", "custom"\] as const/);
   assert.match(usersPage, /aria-pressed=\{createPreset === preset\}/);
 });

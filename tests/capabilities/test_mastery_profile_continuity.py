@@ -133,6 +133,8 @@ async def test_selected_profile_write_needs_a_successful_native_receipt(system):
     context = UnifiedContext(
         user_message="Use connected explanations.",
         session_id="new",
+        # Assertions below match English wording; this fork defaults to "zh".
+        language="en",
         metadata={"mastery_mode": True, "mastery_path_id": "path"},
     )
     kwargs = cap.augment_kwargs("mastery_profile", {"teaching_strategy": "invalid"}, context)
@@ -156,6 +158,8 @@ async def test_profile_failure_has_one_repair_round_then_teaching_with_unsaved_n
     cap = MasteryLoopCapability()
     context = UnifiedContext(
         user_message="Use connected explanations.",
+        # The assertion below matches English wording; this fork defaults to "zh".
+        language="en",
         metadata={"mastery_mode": True, "mastery_path_id": "path"},
     )
     result = await MasteryProfileTool().execute(
@@ -189,7 +193,8 @@ def test_unsaved_profile_notice_does_not_finish_an_active_tool_round(quiz_reques
     from deeptutor.capabilities.mastery.loop import MasteryLoopCapability
     from deeptutor.core.context import UnifiedContext
 
-    context = UnifiedContext(metadata={"mastery_mode": True})
+    # Assertions below match English wording; this fork defaults to "zh".
+    context = UnifiedContext(language="en", metadata={"mastery_mode": True})
     capability = MasteryLoopCapability()
     state = context.extension("mastery")
     state.update(profile_write_pending=True, quiz_requested=quiz_requested)

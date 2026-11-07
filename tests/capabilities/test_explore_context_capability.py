@@ -17,11 +17,15 @@ from deeptutor.runtime.stream_bus import StreamBus
 def _ctx(**metadata: Any) -> UnifiedContext:
     attachments = metadata.pop("_attachments", [])
     manifest = metadata.pop("_manifest", "")
+    # This fork's default turn language is "zh"; these cases assert the English
+    # prompt wording, so pin it explicitly rather than relying on the default.
+    language = metadata.pop("_language", "en")
     return UnifiedContext(
         session_id="s1",
         user_message="what did this chat do?",
         attachments=attachments,
         source_manifest=manifest,
+        language=language,
         metadata=metadata,
     )
 

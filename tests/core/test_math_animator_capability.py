@@ -76,6 +76,15 @@ async def test_math_animator_capability_emits_summary_and_result(
                 ),
             )
 
+        # Local extension: the capability calls these between render and
+        # summary to write and mix sentence-aligned narration.
+        async def run_narration_script(self, **_kwargs):
+            return SimpleNamespace(sentences=["这是一段旁白。"])
+
+        async def run_narration(self, *, render_result, **_kwargs):
+            render_result.narration_status = "skipped"
+            return render_result
+
         async def run_summary(self, **_kwargs):
             return SimpleNamespace(
                 summary_text="用户想讲抛物线，系统生成了一个视频动画。",
@@ -110,6 +119,9 @@ async def test_math_animator_capability_emits_summary_and_result(
         "concept_design",
         "code_generation",
         "code_retry",
+        # Local extension: spoken script + narration overlay.
+        "narration_script",
+        "narration",
         "summary",
         "render_output",
     ]

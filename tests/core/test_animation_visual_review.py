@@ -84,6 +84,14 @@ def animation_pipeline(monkeypatch):
                 visual_review=review if self.options.get("enable_visual_review") else None,
             )
 
+        # Local extension: spoken script + narration overlay.
+        async def run_narration_script(self, **kwargs):
+            return SimpleNamespace(sentences=["A sine wave rises and falls."])
+
+        async def run_narration(self, *, render_result, **kwargs):
+            render_result.narration_status = "skipped"
+            return render_result
+
         async def run_summary(self, **kwargs):
             return SummaryPayload(summary_text="Animation ready")
 

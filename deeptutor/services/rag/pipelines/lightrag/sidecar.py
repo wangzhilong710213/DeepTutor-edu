@@ -226,7 +226,22 @@ def build_ir(manifest: dict[str, Any], bundle: Path):
                 body.strip() if isinstance(body, str) and "<table" in body.lower() else None
             )
             if not table_rows and not table_html:
-                raise SidecarMappingError(f"Structured table {index} has no usable body")
+                # Degenerate table (e.g. empty or image-only placeholder from
+                # MinerU). Skip the structured IRTable and fall back to emitting
+                # the caption/footnotes as plain text so the document parse does
+                # not abort the entire ingestion pipeline.
+                import logging
+                logging.getLogger(__name__).warning(
+                    "Skipping degenerate table block %d (no usable body); "
+                    "emitting caption/footnotes as plain text instead.",
+                    index,
+                )
+                caption_text = _caption(item, "table_caption")
+                footnote_texts = _strings(item.get("table_footnote") or item.get("footnotes"))
+                if caption_text:
+                    current_lines.append(caption_text)
+                current_lines.extend(footnote_texts)
+                continue
             key = next_key("tb")
             current_tables.append(
                 IRTable(

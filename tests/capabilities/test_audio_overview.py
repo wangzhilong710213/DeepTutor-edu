@@ -52,8 +52,11 @@ def test_audio_overview_is_registered_with_request_contract() -> None:
 @pytest.mark.asyncio
 async def test_audio_overview_requires_kb_before_external_calls() -> None:
     capability = AudioOverviewCapability()
+    # Pin English: this fork defaults the turn language to "zh", and the error
+    # message is localized.
+    ctx = UnifiedContext(user_message="Summarize", language="en")
     with pytest.raises(AudioOverviewError, match="knowledge base"):
-        await capability.run(UnifiedContext(user_message="Summarize"), StreamBus())
+        await capability.run(ctx, StreamBus())
 
 
 def test_parse_script_enforces_alternation_and_known_citations() -> None:

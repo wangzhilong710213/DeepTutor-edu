@@ -124,7 +124,14 @@ class QuizResultItem(BaseModel):
     correct_answer: str = ""
     explanation: str | None = ""
     difficulty: str | None = ""
-    is_correct: bool
+    # ``None`` marks a question the learner submitted that is still waiting
+    # on the LLM judge (open-ended / image-answered / fill-in-blank). The
+    # client only reports a definitive ``is_correct`` once the judge has
+    # spoken; before that it is ``null`` so the score tally never mis-counts
+    # an in-flight answer as "wrong".
+    is_correct: bool | None
+    result: str = "ungraded"
+    confidence: float | None = None
 
     @field_validator("options", mode="before")
     @classmethod
@@ -136,6 +143,28 @@ class QuizResultItem(BaseModel):
     def _coerce_str(cls, v):
         return v if isinstance(v, str) else ""
 
+    @field_validator("result", mode="before")
+    @classmethod
+    def _coerce_result(cls, v):
+        from deeptutor.core.assessment import ASSESSMENT_RESULTS, DEFAULT_ASSESSMENT_RESULT
+
+        if isinstance(v, str) and v in ASSESSMENT_RESULTS:
+            return v
+        return DEFAULT_ASSESSMENT_RESULT
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _coerce_confidence(cls, v):
+        if v is None:
+            return None
+        try:
+            value = round(float(v), 4)
+        except (TypeError, ValueError):
+            return None
+        if not 0.0 <= value <= 1.0:
+            return None
+        return value
+
 
 class QuizResultsRequest(BaseModel):
     answers: list[QuizResultItem] = Field(default_factory=list)
@@ -143,20 +172,53 @@ class QuizResultsRequest(BaseModel):
 
 
 def _format_quiz_results_message(answers: list[QuizResultItem]) -> str:
+    """Render the per-question verdicts into the ``[Quiz Performance]`` block.
+
+    Auto-gradable types (choice / concept / fill-in-blank) are graded client-
+    side via exact string match and report ``is_correct`` only; subjective /
+    image-answered types are graded by the LLM judge and report a structured
+    ``result`` (correct / partial / incorrect / ungraded). The summary line
+    counts full "correct" answers, then flags how many partial and how many
+    ungraded so a teacher reading the block can tell "the learner actually
+    missed this" apart from "the learner answered but we never ran a judge
+    on it" — the exact distinction the legacy binary ``is_correct`` used to
+    blur.
+    """
     total = len(answers)
-    correct = sum(1 for item in answers if item.is_correct)
+    correct = sum(1 for item in answers if item.result == "correct")
+    partial = sum(1 for item in answers if item.result == "partial")
+    incorrect = sum(1 for item in answers if item.result == "incorrect")
+    ungraded = sum(1 for item in answers if item.result not in ("correct", "partial", "incorrect"))
     score_pct = round((correct / total) * 100) if total else 0
+
+    def _status(item: QuizResultItem) -> str:
+        # ``is_correct`` is ``None`` only while the LLM judge is still
+        # running on an open-ended / image / fill-in-blank answer — treat
+        # that as "pending" rather than "incorrect". Once the verdict lands
+        # it becomes a definitive bool.
+        if item.is_correct is None:
+            return "Pending"
+        # Fall back to the binary verdict only when no structured result was
+        # reported (e.g. an auto-gradable type that never went through a
+        # judge). ``partial`` and ``ungraded`` have no binary equivalent.
+        if item.result in ("correct", "partial", "incorrect"):
+            return item.result.capitalize()
+        return "Correct" if item.is_correct else "Incorrect"
+
     lines = ["[Quiz Performance]"]
     for idx, item in enumerate(answers, 1):
         question = item.question.strip().replace("\n", " ")
         user_answer = (item.user_answer or "").strip() or "(blank)"
-        status = "Correct" if item.is_correct else "Incorrect"
+        status = _status(item)
         suffix = f" ({status})"
-        if not item.is_correct and (item.correct_answer or "").strip():
+        if status != "Correct" and (item.correct_answer or "").strip():
             suffix = f" ({status}, correct: {(item.correct_answer or '').strip()})"
         qid = f"[{item.question_id}] " if item.question_id else ""
         lines.append(f"{idx}. {qid}Q: {question} -> Answered: {user_answer}{suffix}")
-    lines.append(f"Score: {correct}/{total} ({score_pct}%)")
+    summary = f"Score: {correct}/{total} ({score_pct}%)"
+    if partial or incorrect or ungraded:
+        summary += f" (+{partial} partial, {incorrect} incorrect, {ungraded} ungraded)"
+    lines.append(summary)
     return "\n".join(lines)
 
 

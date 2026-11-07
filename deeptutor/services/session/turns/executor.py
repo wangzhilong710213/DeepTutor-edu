@@ -1070,6 +1070,30 @@ class TurnExecutor:
                 },
             )
 
+            # ── 教育扩展：IAE 学科归因挂载点 ─────────────────────────────
+            # 任务书 6 节：UnifiedContext 构建之后、能力层执行之前介入。
+            # Best-effort 中间件 —— attribute_turn 内部吞掉一切异常，失败
+            # 不影响主会话流程；结果写入 context.metadata["iae_attribution"]，
+            # 乐观 KB 注入在归因内部完成（直接追加 context.knowledge_bases）。
+            # 注意：归因里的语义信号会走 embedding 网络调用（httpx 默认
+            # 60s 超时），绝不能在事件循环线程内 await —— 那会冻结整个
+            # uvicorn 服务器。这里用 daemon 线程 fire-and-forget：不经过
+            # 事件循环的默认 executor（loop shutdown 时 join 未完成线程
+            # 会死锁），归因本身是乐观注入，本 turn 拿不到结果没有损失。
+            try:
+                import threading
+
+                from deeptutor.edu.iae.engine import attribute_turn
+
+                threading.Thread(
+                    target=lambda: asyncio.run(attribute_turn(context)),
+                    name="iae-attribute",
+                    daemon=True,
+                ).start()
+                logger.info("IAE attribution mounted (fire-and-forget)")
+            except Exception:
+                logger.warning("IAE attribution mount failed", exc_info=True)
+
             pending_done_event: StreamEvent | None = None
             async for event in self.turn_engine.execute(context):
                 if event.type == StreamEventType.SESSION:

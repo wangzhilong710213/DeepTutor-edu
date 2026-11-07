@@ -19,6 +19,9 @@ it("new profiles see five primary entries and two folded features", () => {
     readNavLayout(),
     DEFAULT_COLLAPSED_NAV
   );
+  // "/edu" is the edu extension's teacher console. It ships last and is
+  // filtered out of the rendered list by ``navVisibleUnderTeacher`` for any
+  // account without a teacher profile.
   expect(resolved.visible).toEqual([
     "/chat",
     "/partners",
@@ -26,6 +29,7 @@ it("new profiles see five primary entries and two folded features", () => {
     "/space",
     "/calendar",
     "/kanban",
+    "/edu",
   ]);
   expect(resolved.collapsed).toEqual(["/co-writer", "/agents"]);
   expect(resolved.customized).toBe(false);

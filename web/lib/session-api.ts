@@ -221,7 +221,20 @@ export interface QuizResultItem {
   correct_answer: string;
   explanation?: string;
   difficulty?: string;
-  is_correct: boolean;
+  /**
+   * ``null`` means "submitted but not yet graded by the LLM judge" — only
+   * open-ended / image-answered / fill-in-blank types use this, and only
+   * until the judge verdict lands. The backend treats ``null`` as ungraded
+   * in the score tally so an in-flight question is never mis-counted as a
+   * wrong answer.
+   */
+  is_correct: boolean | null;
+  /**
+   * Structured LLM-judged verdict. Absent on auto-gradable types that never
+   * ran through a judge; the backend treats a missing value as "ungraded".
+   */
+  result?: "correct" | "incorrect" | "partial" | "ungraded" | "voided";
+  confidence?: number | null;
 }
 
 async function expectJson<T>(response: Response): Promise<T> {

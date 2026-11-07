@@ -9,6 +9,13 @@ export interface SettingsAccess {
   showLearnerOnly: boolean;
   /** Ordinary standard/custom accounts may act as authorized guardians. */
   showGuardianOnly: boolean;
+  /**
+   * Learning-restricted account (learner with an active learning policy): the
+   * backend surface gate 403s every /api/settings endpoint except the
+   * self-service learner profile — hide all categories but that one instead
+   * of letting each section error or crash.
+   */
+  restrictedLearner?: boolean;
 }
 
 export const PENDING_SETTINGS_ACCESS: SettingsAccess = {
@@ -16,6 +23,7 @@ export const PENDING_SETTINGS_ACCESS: SettingsAccess = {
   hideAdminOnly: true,
   showLearnerOnly: false,
   showGuardianOnly: false,
+  restrictedLearner: false,
 };
 
 /** Convert the backend's account identity into the settings visibility model. */
@@ -37,5 +45,9 @@ export function settingsAccessFromAuthStatus(
     showGuardianOnly:
       ordinaryAuthenticatedUser &&
       (authStatus.preset === "standard" || authStatus.preset === "custom"),
+    // Mirror the backend surface gate: a learning policy restricts surfaces
+    // to chat/reading, so every /api/settings section is 403 for the account.
+    restrictedLearner:
+      ordinaryAuthenticatedUser && Boolean(authStatus.learning_policy),
   };
 }

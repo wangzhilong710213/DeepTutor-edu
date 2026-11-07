@@ -341,6 +341,11 @@ class QuizHistoryEntry:
     user_answer: str
     is_correct: bool | None
     turn_id: str = ""
+    # Structured LLM-judged verdict when available; ``None`` means the entry
+    # was graded by the legacy client-side exact match (auto-gradable types)
+    # or never judged at all. Consumed by ``_render_quiz_history`` to surface
+    # a "partial" / "ungraded" state instead of mis-grading it as "incorrect".
+    result: str | None = None
 
 
 @dataclass
@@ -938,6 +943,20 @@ class QuestionPipeline:
             eager_sub_trace=True,
         )
         payload = self._parse_quiz_payload(outcome.final_text)
+        if not payload and outcome.reasoning_text:
+            # C2 fallback: a reasoning model may have written the entire quiz
+            # JSON into the thinking channel (``reasoning_content`` / inline
+            # think) and left the content channel empty. ``_parse_quiz_payload``
+            # already tolerates fenced code, leading prose, and trailing
+            # prose, so it can extract the JSON from the thinking text.
+            payload = self._parse_quiz_payload(outcome.reasoning_text)
+            if payload:
+                await stream.progress(
+                    self._t("notices.recovered_from_thinking"),
+                    source=SOURCE,
+                    stage=STAGE_QUIZZING,
+                    metadata={"trace_kind": "info", "recovered_from_thinking": True},
+                )
         normalized = self._normalize_quiz_payload(template, payload)
         issues = self._collect_quiz_issues(template, normalized)
         if issues:
@@ -964,7 +983,118 @@ class QuestionPipeline:
                     stage=STAGE_QUIZZING,
                     metadata={"trace_kind": "warning"},
                 )
+        # Reference-answer self-verification: the quiz LLM's
+        # ``correct_answer`` can be a mis-computation (e.g. a dot product
+        # the model got wrong). Before the pair is persisted and fed to
+        # the judge, re-derive the answer independently and, on mismatch,
+        # adopt the re-derived value as the authoritative one.
+        normalized, verify_issues = await self._verify_reference_answer(
+            template=template,
+            payload=normalized,
+            stream=stream,
+            client=client,
+        )
+        if verify_issues:
+            issues.extend(verify_issues)
         return self._payload_to_qa_pair(template, normalized, issues=issues)
+
+    async def _verify_reference_answer(
+        self,
+        *,
+        template: QuizTemplate,
+        payload: dict[str, Any],
+        stream: StreamBus,
+        client: Any,
+    ) -> tuple[dict[str, Any], list[str]]:
+        """Independently re-derive ``correct_answer``; return updated payload.
+
+        Returns ``(payload, issues)`` — ``payload`` is either unchanged or has
+        its ``correct_answer`` / ``explanation`` replaced with the
+        independently-re-derived values; ``issues`` is a (possibly empty)
+        list of verification-failure markers, appended to the caller's
+        ``issues`` so the final ``QuizPair.metadata`` records it.
+
+        Only numeric / formula / code / derivation question types are
+        verified — ``choice`` and ``concept`` are structural (their
+        ``correct_answer`` is just an option key or ``true``/``false``) and
+        have no derivation to re-run.
+        """
+        qtype = template.question_type
+        if qtype in (QuestionType.CHOICE.value, QuestionType.CONCEPT.value):
+            return payload, []
+
+        question = str(payload.get("question") or "").strip()
+        reference = str(payload.get("correct_answer") or "").strip()
+        if not question or not reference:
+            return payload, []
+
+        system_prompt = append_language_directive(
+            self._t("verify.system"), self.language
+        )
+        user_prompt = self._t(
+            "verify.user_template",
+            question=question,
+            question_type=qtype,
+            options=json.dumps(payload.get("options") or {}, ensure_ascii=False),
+            reference_answer=reference,
+            explanation=str(payload.get("explanation") or "").strip(),
+        )
+        iter_meta = self._build_simple_trace_meta(
+            call_id_root=f"quiz-verify-{template.question_id}",
+            label=self._t("labels.verify", default="Verifying reference answer"),
+            stage=STAGE_QUIZZING,
+            call_kind="llm_reasoning",
+            trace_role="thought",
+            trace_group=TRACE_GROUP_QUIZ,
+            question_id=template.question_id,
+        )
+        step = await self._run_labeled_step(
+            client=client,
+            messages=self._build_system_user_messages(system_prompt, user_prompt),
+            tool_schemas=None,
+            protocol=_PROTOCOL_REPAIR,
+            stream=stream,
+            stage=STAGE_QUIZZING,
+            iter_meta=iter_meta,
+            max_tokens=REPAIR_MAX_TOKENS,
+        )
+        raw = step.text or ""
+        if step.reasoning_text and not raw.strip():
+            raw = step.reasoning_text
+        # The verify prompt asks for a strict JSON object; ``_parse_quiz_payload``
+        # tolerates fenced / leading-prose / trailing-prose and is a safe
+        # extractor for the small flat dict we need here.
+        verdict = self._parse_quiz_payload(raw)
+        if not verdict or not isinstance(verdict.get("verified_correct"), bool):
+            # Verification step itself failed (no parseable JSON / missing
+            # required key): keep the original reference and flag it so the
+            # downstream judge knows the reference was NOT independently
+            # confirmed.
+            return payload, ["reference_unverified"]
+
+        if verdict["verified_correct"]:
+            return payload, []
+
+        # Mismatch: adopt the independently-derived answer as the reference.
+        independent = str(verdict.get("independent_answer") or "").strip()
+        issues: list[str] = ["reference_answer_verified_mismatch"]
+        if not independent:
+            # The verifier found the reference wrong but didn't produce a
+            # usable correction — flag it but keep the original value rather
+            # than corrupting the pair with an empty answer.
+            return payload, issues + ["reference_correction_missing"]
+        updated = dict(payload)
+        updated["correct_answer"] = independent
+        explanation = str(payload.get("explanation") or "").strip()
+        reason = str(verdict.get("reason") or "").strip()
+        suffix = (
+            "（参考答案已由独立验算更正）"
+            if self.language != "zh"
+            else "(Reference answer corrected by independent verification)"
+        )
+        parts = [p for p in (explanation, reason, suffix) if p]
+        updated["explanation"] = " ".join(parts)
+        return updated, issues
 
     async def _repair_quiz_payload(
         self,
@@ -1037,7 +1167,12 @@ class QuestionPipeline:
                 max_tokens=self._budgets["repair"]["max_tokens"],
                 reasoning_effort=RETRY_REASONING_EFFORT,
             )
-        return self._parse_quiz_payload(step.text)
+        repaired_payload = self._parse_quiz_payload(step.text)
+        if not repaired_payload and step.reasoning_text:
+            # Same C2 fallback as the first attempt: a reasoning model may
+            # have written the repaired JSON into the thinking channel.
+            repaired_payload = self._parse_quiz_payload(step.reasoning_text)
+        return repaired_payload
 
     # ------------------------------------------------------------------
     # Tool Summarizer (Phase 1 reflection over a single tool_result)
@@ -1875,7 +2010,7 @@ class QuestionPipeline:
             return self._t("empty.no_quiz_history")
         lines = [
             (
-                f"- ({entry.turn_id or '?'}) [{self._correctness_label(entry.is_correct)}] "
+                f"- ({entry.turn_id or '?'}) [{self._correctness_label(entry)}] "
                 f"{entry.question[:160]}"
                 + (
                     f" — learner answer: {entry.user_answer[:80]}; "
@@ -1888,10 +2023,26 @@ class QuestionPipeline:
         ]
         return "\n".join(lines)
 
-    def _correctness_label(self, is_correct: bool | None) -> str:
-        if is_correct is True:
+    def _correctness_label(self, entry: QuizHistoryEntry) -> str:
+        """Human-readable per-entry verdict for the explore prompt.
+
+        Prefers the structured LLM verdict (``entry.result``) when present,
+        because it can express "partial" and "ungraded" — states the legacy
+        binary ``is_correct`` collapses to "incorrect". Falls back to the
+        binary value for auto-gradable rows that were never judged.
+        """
+        if entry.result in ("correct", "partial", "incorrect", "ungraded", "voided"):
+            labels = {
+                "correct": "correct" if self.language != "zh" else "做对",
+                "partial": "partial" if self.language != "zh" else "部分正确",
+                "incorrect": "incorrect" if self.language != "zh" else "做错",
+                "ungraded": "ungraded" if self.language != "zh" else "未判",
+                "voided": "voided" if self.language != "zh" else "已作废",
+            }
+            return labels[entry.result]
+        if entry.is_correct is True:
             return "correct" if self.language != "zh" else "做对"
-        if is_correct is False:
+        if entry.is_correct is False:
             return "incorrect" if self.language != "zh" else "做错"
         return "unknown" if self.language != "zh" else "未知"
 

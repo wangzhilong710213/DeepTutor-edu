@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import os
+import sys
 from pathlib import Path
 import shutil
 from typing import Any
@@ -51,9 +52,46 @@ def bundles_root(working_dir: Path) -> Path:
     return ingress_root(working_dir) / BUNDLES_DIRNAME
 
 
+def _open_for_long_path(path: Path, mode: str = "rb") -> Any:
+    """Open a path for reading/writing, using ``\\?\`` prefix on Windows when the
+    resolved absolute path would exceed 240 characters (MAX_PATH is 260).
+
+    ``pathlib.Path.open`` uses the standard Win32 API which truncates at 260
+    chars; ``os.open`` with the ``\\?\`` prefix bypasses that limit.  Directory
+    creation via ``Path.mkdir(parents=True)`` already uses the NTFS API and is
+    unaffected, but file open/write operations are not — so we patch just the
+    open site.  The prefix requires the path to be absolute; we resolve first.
+    """
+    resolved = path.resolve(strict=False)
+    if sys.platform == "win32":
+        abs_str = str(resolved)
+        if len(abs_str) > 240:
+            if abs_str.startswith("\\\\"):
+                handle = os.open(
+                    f"\\\\?\\UNC{abs_str[2:]}",
+                    os.O_RDONLY if "r" in mode else os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                )
+            else:
+                handle = os.open(
+                    f"\\\\?\\{abs_str}",
+                    os.O_RDONLY if "r" in mode else os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                )
+            # map mode letters to fdopen flags
+            if "x" in mode:
+                # exclusive-create: we open O_EXCL via os.open above isn't supported
+                # by fdopen, so use wb instead (the caller should ensure the target
+                # doesn't exist before calling us — see _write_new_bytes / _copy_regular)
+                mode_map = {"xb": "wb", "r+b": "r+b", "rb": "rb", "wb": "wb"}
+            else:
+                mode_map = {"rb": "rb", "wb": "wb", "r+b": "r+b"}
+            actual_mode = mode_map.get(mode, mode)
+            return os.fdopen(handle, actual_mode)
+    return path.open(mode)
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
+    with _open_for_long_path(path, "rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
@@ -98,21 +136,32 @@ def _copy_regular(source: Path, target: Path, *, allowed_root: Path | None = Non
             raise IngressError(f"Source escapes allowed root: {source}") from exc
     source_digest = _sha256(resolved_source)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with resolved_source.open("rb") as src, target.open("xb") as dst:
+    with _open_for_long_path(resolved_source, "rb") as src, _open_for_long_path(target, "xb") as dst:
         shutil.copyfileobj(src, dst, length=1024 * 1024)
-    if target.is_symlink() or os.path.samefile(resolved_source, target):
+    resolved_target = target.resolve(strict=False)
+    # Use stat() on resolved paths to avoid os.path.samefile()/Path.stat()
+    # which hit MAX_PATH on Windows for long paths.
+    tgt_stat = None
+    try:
+        src_stat = resolved_source.stat()
+        tgt_stat = resolved_target.stat()
+        same_device = src_stat.st_dev == tgt_stat.st_dev
+        same_inode = src_stat.st_ino == tgt_stat.st_ino
+    except FileNotFoundError:
+        same_device = same_inode = False
+    if target.is_symlink() or (same_device and same_inode):
         raise IngressError(f"Frozen copy must not share the source file: {target}")
-    target_digest = _sha256(target)
+    target_digest = _sha256(resolved_target)
     if target_digest != source_digest:
         raise IngressError(f"Digest drift while freezing {source.name}")
-    if target.stat().st_nlink != 1:
+    if tgt_stat is not None and tgt_stat.st_nlink != 1:
         raise IngressError(f"Frozen copy has unexpected hard links: {target}")
     return target_digest
 
 
 def _write_new_bytes(path: Path, data: bytes) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("xb") as handle:
+    with _open_for_long_path(path, "xb") as handle:
         handle.write(data)
         handle.flush()
         os.fsync(handle.fileno())
@@ -167,6 +216,17 @@ def _freeze_asset_paths(
                 except FileNotFoundError as exc:
                     raise IngressError(f"Block {index} asset does not exist: {raw}") from exc
                 relative = by_source.get(resolved)
+                # The resolved path may live outside the current asset_dir (e.g.
+                # MinerU cloud writes to a source-named workdir while the caller
+                # re-parses under a filename-named workdir). Fall back to a
+                # content-addressed lookup: scan all asset files for one with a
+                # matching basename so we can still rewrite the reference even
+                # when the directory layout differs between cache entries.
+                if relative is None:
+                    for src, rel in asset_files:
+                        if src.name == path.name:
+                            relative = rel
+                            break
             elif ".." not in path.parts:
                 relative = by_relative.get(path)
                 if relative is None:

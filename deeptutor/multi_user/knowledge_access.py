@@ -74,6 +74,46 @@ def _strip_resource_prefix(value: str) -> tuple[str | None, str]:
     return None, raw
 
 
+def _grant_item_base_dir(item: dict[str, Any]) -> Path:
+    """Workspace that physically holds an assigned KB grant entry.
+
+    A grant entry may carry ``owner_uid`` (set by the edu class-KB sharing):
+    the KB then lives in that user's own workspace, not the admin's. Entries
+    without it keep the historical admin-workspace meaning.
+    """
+    owner_uid = str(item.get("owner_uid") or "").strip()
+    if owner_uid:
+        # Late-bound read: ``paths.USERS_ROOT`` is monkeypatched per test, so
+        # an import-time snapshot would resolve grants into the real tree.
+        from .paths import USERS_ROOT
+
+        return (Path(USERS_ROOT) / owner_uid / "knowledge_bases").resolve()
+    return admin_kb_base_dir()
+
+
+def _grant_item_manager(item: dict[str, Any]) -> KnowledgeBaseManager:
+    base_dir = _grant_item_base_dir(item)
+    return _manager_for(str(base_dir.resolve()))
+
+
+def _assigned_grant_items() -> dict[str, dict[str, Any]]:
+    """Assigned admin-scope KB entries for the current user, keyed by name."""
+    user = get_current_user()
+    if user.is_admin:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for item in load_grant(user.id).get("knowledge_bases", []) or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or item.get("kb_name") or "").strip()
+        resource_id = str(item.get("resource_id") or item.get("id") or "")
+        if resource_id.startswith(ADMIN_PREFIX):
+            name = resource_id[len(ADMIN_PREFIX) :]
+        if name:
+            out[name] = item
+    return out
+
+
 def _assigned_admin_names() -> set[str]:
     user = get_current_user()
     if user.is_admin:
@@ -133,10 +173,11 @@ def _resolve_kb(kb_ref: str, *, require_write: bool = False) -> KnowledgeResourc
         )
 
     user_manager = current_kb_manager()
-    assigned_names = _assigned_admin_names()
+    grant_items = _assigned_grant_items()
 
     if requested_source == "admin":
-        if name not in assigned_names:
+        item = grant_items.get(name)
+        if item is None:
             raise AccessError(status_code=403, detail="Knowledge base is not assigned to you")
         if require_write:
             raise AccessError(
@@ -145,7 +186,9 @@ def _resolve_kb(kb_ref: str, *, require_write: bool = False) -> KnowledgeResourc
         return KnowledgeResource(
             id=f"admin:kb:{name}",
             name=name,
-            base_dir=admin_kb_base_dir(),
+            # The KB may live in the *owner's* workspace (edu class KB), not the
+            # admin's; ``_grant_item_base_dir`` resolves that from ``owner_uid``.
+            base_dir=_grant_item_base_dir(item),
             source="admin",
             assigned=True,
             read_only=True,
@@ -184,7 +227,7 @@ def _resolve_kb(kb_ref: str, *, require_write: bool = False) -> KnowledgeResourc
             read_only=False,
         )
 
-    if name in assigned_names:
+    if name in grant_items:
         if require_write:
             raise AccessError(
                 status_code=403, detail="Assigned admin knowledge bases are read-only"
@@ -192,7 +235,7 @@ def _resolve_kb(kb_ref: str, *, require_write: bool = False) -> KnowledgeResourc
         return KnowledgeResource(
             id=f"admin:kb:{name}",
             name=name,
-            base_dir=admin_kb_base_dir(),
+            base_dir=_grant_item_base_dir(grant_items[name]),
             source="admin",
             assigned=True,
             read_only=True,
@@ -312,10 +355,10 @@ def _list_visible_knowledge_bases() -> list[dict[str, Any]]:
     if user.is_admin:
         return items
 
-    admin_manager = admin_kb_manager()
-    admin_names = set(admin_manager.list_knowledge_bases())
     existing_ids = {item["id"] for item in items}
     for item in load_grant(user.id).get("knowledge_bases", []) or []:
+        if not isinstance(item, dict):
+            continue
         name = str(item.get("name") or item.get("kb_name") or "").strip()
         resource_id = str(item.get("resource_id") or item.get("id") or "")
         if resource_id.startswith(ADMIN_PREFIX):
@@ -325,6 +368,10 @@ def _list_visible_knowledge_bases() -> list[dict[str, Any]]:
         rid = f"admin:kb:{name}"
         if rid in existing_ids:
             continue
+        # Availability is judged against the workspace that physically holds
+        # the KB (the owner's when the grant carries ``owner_uid``), not a
+        # fixed admin workspace.
+        holder_names = set(_grant_item_manager(item).list_knowledge_bases())
         items.append(
             {
                 "id": rid,
@@ -332,7 +379,7 @@ def _list_visible_knowledge_bases() -> list[dict[str, Any]]:
                 "source": "admin",
                 "assigned": True,
                 "read_only": True,
-                "available": name in admin_names,
+                "available": name in holder_names,
                 "provenance_label": "Assigned by admin",
                 "needs_admin_reindex": bool(item.get("needs_admin_reindex", False)),
                 "embedding_signature": item.get("embedding_signature", ""),

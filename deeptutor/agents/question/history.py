@@ -87,6 +87,10 @@ async def load_session_quiz_history(
             is_correct: bool | None = None
         else:
             is_correct = bool(raw.get("is_correct"))
+        # ``result`` is the LLM-judged verdict when one was written back;
+        # legacy auto-gradable rows only have ``is_correct``. Surface both so
+        # the explore prompt can tell "partial" apart from "incorrect".
+        result_raw = str(raw.get("result") or "").strip()
         entries.append(
             QuizHistoryEntry(
                 question=question,
@@ -95,6 +99,7 @@ async def load_session_quiz_history(
                 user_answer=user_answer,
                 is_correct=is_correct,
                 turn_id=str(raw.get("turn_id") or "").strip(),
+                result=result_raw or None,
             )
         )
     return entries

@@ -134,6 +134,16 @@ class LabeledStepResult:
     # again with thinking turned down. Quiz's plan step read the empty string
     # as a plan of zero questions and emitted no quiz at all (#1318).
     reasoning_only: bool = False
+    # ``reasoning_text`` accumulates every thinking-channel fragment emitted
+    # during this call: the dedicated ``reasoning_content`` deltas (see the
+    # branch around :data:`reasoning_text` in the streaming loop) and the
+    # inline `` prelude body. It is retained so capabilities like
+    # ``deep_question`` can fall back to extracting the quiz JSON from the
+    # thinking channel when a reasoning model writes the answer there but
+    # leaves the content channel empty. The prelude body (inline `` think``
+    # blocks) is **not** cleaned by ``clean_thinking_tags`` (which only runs
+    # on the returned ``text``), so raw JSON inside it survives as-is.
+    reasoning_text: str = ""
 
 
 async def run_labeled_step(
@@ -299,13 +309,15 @@ async def run_labeled_step(
         label so a real ``THINK`` label that follows naturally merges into
         the same trace. The raw text is also retained in ``content_acc`` so
         :func:`clean_thinking_tags` can strip the entire prelude block from
-        the returned text at the end.
+        the returned text at the end, and in ``reasoning_acc`` so callers
+        can recover inline-think JSON when the content channel is empty.
         """
         nonlocal output_chars_seen
         if not text:
             return
         output_chars_seen += len(text)
         content_acc.append(text)
+        reasoning_acc.append(text)
         await _open_sub_trace()
         await stream.thinking(
             text,
@@ -662,4 +674,5 @@ async def run_labeled_step(
             and not ordered_tool_calls
             and bool(reasoning_acc_text or saw_pre_label_think)
         ),
+        reasoning_text="".join(reasoning_acc),
     )

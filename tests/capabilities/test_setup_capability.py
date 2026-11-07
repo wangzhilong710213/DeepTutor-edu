@@ -157,6 +157,16 @@ async def test_setup_can_select_malay_reply_language(isolated_settings: Path) ->
 
 @pytest.mark.asyncio
 async def test_apply_reports_a_coupled_setting(isolated_settings: Path) -> None:
+    # This fork defaults the interface language to Chinese, so moving it to
+    # "zh" would not be a change at all. Seed a legacy file that predates the
+    # interface/reply split (only ``language``) and move it to another
+    # language — the reply language must travel with it and be reported.
+    from deeptutor.services.settings import interface_settings
+
+    legacy = interface_settings._interface_settings_file()
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_text('{"language": "en"}', encoding="utf-8")
+
     outcome = await apply_setting("interface.language", "zh")
 
     assert outcome.ok
@@ -190,7 +200,8 @@ async def test_apply_rejects_a_value_outside_the_offered_choices(
 
     assert not outcome.ok
     assert "not one of the available options" in outcome.error
-    assert get_ui_settings()["language"] == "en"
+    # This fork defaults the interface language to Chinese.
+    assert get_ui_settings()["language"] == "zh"
 
 
 @pytest.mark.asyncio

@@ -13,12 +13,15 @@ from .agents import (
     CodeGeneratorAgent,
     ConceptAnalysisAgent,
     ConceptDesignAgent,
+    NarrationScriptAgent,
     SummaryAgent,
     VisualReviewAgent,
 )
 from .duration_utils import parse_target_duration_seconds
 from .models import RenderResult, VisualReviewResult
 from .renderer import ManimRenderError, ManimRenderService
+from .narration import NarrationService, normalise_sentences
+from .renderer import ManimRenderService
 from .request_config import MathAnimatorRequestConfig
 from .retry_manager import CodeRetryManager
 from .visual_review import VisualReviewService
@@ -77,6 +80,12 @@ class MathAnimatorPipeline:
             api_version=api_version,
             language=language,
         )
+        self.narration_script_agent = NarrationScriptAgent(
+            api_key=api_key,
+            base_url=base_url,
+            api_version=api_version,
+            language=language,
+        )
         self.visual_review_agent = (
             VisualReviewAgent(
                 api_key=api_key,
@@ -96,6 +105,7 @@ class MathAnimatorPipeline:
             self.code_agent,
             self.repair_agent,
             self.summary_agent,
+            self.narration_script_agent,
             self.visual_review_agent,
         ):
             if agent is not None:
@@ -285,6 +295,87 @@ class MathAnimatorPipeline:
             if item is not None:
                 artifact.url = item.url
         render_result.workspace_items = [item.to_dict() for item in items]
+
+    async def run_narration_script(
+        self,
+        *,
+        user_input: str,
+        analysis,
+        video_duration: float,
+    ):
+        """Write the spoken script for the rendered clip.
+
+        Kept separate from ``narrative_steps``: those are director notes for
+        building the animation, while this is natural speech meant to be read
+        aloud and is budgeted against the clip length.
+        """
+        return await self.narration_script_agent.process(
+            user_input=user_input,
+            analysis=analysis,
+            video_duration=video_duration,
+        )
+
+    async def run_narration(
+        self,
+        *,
+        turn_id: str,
+        analysis,
+        render_result: RenderResult,
+        narration_sentences: list[str] | None = None,
+        on_narration_progress: Callable[[str, bool], Any] | None = None,
+    ) -> RenderResult:
+        """Overlay sentence-aligned TTS narration onto a rendered silent clip.
+
+        Strictly additive and non-destructive: it never re-renders and never
+        touches the rendering path. On any TTS/ffmpeg failure it keeps the
+        silent artifact and records ``narration_status`` as ``"failed"`` (or
+        ``"skipped"`` when there is nothing to speak), so a broken TTS
+        provider can never break a video that would otherwise succeed.
+        """
+        if render_result.output_mode == "image":
+            render_result.narration_status = "skipped"
+            return render_result
+
+        sentences = normalise_sentences(list(narration_sentences or []))
+        if not sentences:
+            # No dedicated script (generation failed or was skipped): fall back
+            # to the director notes so the clip is not left silent, accepting
+            # that they read less naturally.
+            sentences = normalise_sentences(list(analysis.narrative_steps or []))
+        if not sentences:
+            render_result.narration_status = "skipped"
+            return render_result
+
+        service = NarrationService(turn_id, progress_callback=on_narration_progress)
+        try:
+            voiced = await service.mix_narration(
+                sentences=sentences,
+                render_result=render_result,
+            )
+        except Exception as exc:  # noqa: BLE001 - narration must never break the turn
+            # Deliberately broad: TTS providers raise their own errors
+            # (``VoiceProviderError`` for a network/API failure, plus whatever
+            # PyAV raises). Narration is an optional enhancement, so any of
+            # them degrades to the silent artifact rather than failing a video
+            # that already rendered successfully.
+            render_result.narration_status = "failed"
+            if on_narration_progress is not None:
+                await on_narration_progress(
+                    f"Narration skipped: {type(exc).__name__}: {exc}", raw=True
+                )
+            return render_result
+
+        if voiced is None:
+            render_result.narration_status = "skipped"
+            return render_result
+
+        # Swap the silent video artifact for its voiced sibling.
+        render_result.artifacts = [
+            voiced if artifact.type == "video" else artifact
+            for artifact in render_result.artifacts
+        ]
+        render_result.narration_status = "ok"
+        return render_result
 
     async def run_summary(
         self,

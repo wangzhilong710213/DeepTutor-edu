@@ -214,6 +214,30 @@ class RegisterRequest(BaseModel):
 
     username: str
     password: str
+    # 教育扩展（本地定制）：``edu_role`` / ``real_name`` 只在管理员建号端点
+    # （``AdminCreateUserRequest``）被采纳；公开自助注册必须在路由里把两者
+    # 清空，否则任何人都能给自己挂上教师/家长角色。
+    edu_role: str | None = None
+    real_name: str | None = None
+
+    @field_validator("real_name")
+    @classmethod
+    def real_name_valid(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
+        if not v:
+            return None
+        if len(v) > 64:
+            raise ValueError("real_name must be at most 64 characters")
+        return v
+
+    @field_validator("edu_role")
+    @classmethod
+    def edu_role_valid(cls, v: str | None) -> str | None:
+        if v is not None and v not in ("teacher", "parent"):
+            raise ValueError("edu_role must be 'teacher' or 'parent'")
+        return v
 
     @field_validator("username")
     @classmethod
@@ -317,6 +341,19 @@ class AdminCreateUserRequest(RegisterRequest):
     preset: AccountPreset = "standard"
 
 
+class SetEduRoleRequest(BaseModel):
+    """Payload for the PUT /users/{username}/edu-role endpoint."""
+
+    edu_role: str | None = None
+
+    @field_validator("edu_role")
+    @classmethod
+    def edu_role_valid(cls, v: str | None) -> str | None:
+        if v is not None and v not in ("teacher", "parent"):
+            raise ValueError("edu_role must be 'teacher' or 'parent'")
+        return v
+
+
 class AdminBatchDeleteRequest(BaseModel):
     """Usernames for an admin-initiated batch deletion."""
 
@@ -363,6 +400,10 @@ class UserInfo(BaseModel):
     preset: AccountPreset = "standard"
     must_change_password: bool = False
     can_change_password: bool = False
+    # edu 叠加层角色（"" = 未绑定；"teacher" / "parent" 见 deeptutor/edu/）。
+    # 与 users.json 的 ``role`` 正交：后者只决定 admin 提权，前者才是
+    # 教师域/家长域的权限来源（edu.db 的 Teacher/ParentProfile）。
+    edu_role: str = ""
 
 
 class LearnerProfileRequest(BaseModel):
@@ -696,6 +737,11 @@ def _learning_surface_for_path(
     path: str, method: str = "GET", *, route_path: str | None = None
 ) -> str:
     normalized = "/" + str(path or "").lstrip("/")
+    # 教育扩展：教师域/家长域路由归 chat 面。edu 路由自身的 ``require_teacher``
+    # 仍会在二次校验里按 edu.db 的 TeacherProfile 做精确裁定；这里只回答
+    # "这个受限账号有没有资格碰这个前缀"，因此不能给更宽的权限。
+    if normalized == "/api/edu" or normalized.startswith("/api/edu/"):
+        return "chat"
     for root, surface in (
         ("/api/reading", "reading"),
         ("/api/courses", "reading"),
@@ -1235,6 +1281,12 @@ async def register(body: RegisterRequest, request: Request, response: Response) 
     _require_private_frontend(request)
     _no_store(response)
 
+    # 教育扩展：公开自助注册只用于引导第一个 admin。``edu_role`` /
+    # ``real_name`` 只允许管理员建号端点写入，否则任何人都能给自己挂上
+    # 教师/家长角色。这里静默清空而不是报错，保持上游请求体契约不变。
+    body.edu_role = None
+    body.real_name = None
+
     if POCKETBASE_ENABLED:
         # PocketBase deployments are documented as single-user. Keep registration
         # closed and require admins to provision users in the PocketBase admin UI.
@@ -1612,7 +1664,19 @@ async def revoke_device(
 @router.get("/users", response_model=list[UserInfo])
 async def get_users(_: TokenPayload = Depends(require_admin)) -> list[UserInfo]:
     """List all registered users. Requires admin role."""
-    return [UserInfo(**u) for u in list_users()]
+    items = [UserInfo(**u) for u in list_users()]
+    # 教育扩展：回填 edu 叠加层角色（users.json 不存它，真相在 edu.db）。
+    try:
+        from deeptutor.edu.db import EduDB
+
+        edu_db = EduDB()
+        for item in items:
+            if item.id:
+                item.edu_role = edu_db.get_edu_role(item.id) or ""
+    except Exception:
+        # edu 层故障不影响用户列表本身
+        logger.warning("Failed to resolve edu roles for user list", exc_info=True)
+    return items
 
 
 def _require_local_learner(current: TokenPayload) -> tuple[str, dict]:
@@ -1792,15 +1856,26 @@ def _create_admin_user(
                 detail="The learner preset could not be initialized.",
             ) from exc
 
+    if user_id and body.edu_role is not None:
+        from deeptutor.edu.db import EduDB
+
+        EduDB().set_edu_role(user_id, body.username, body.edu_role)
+    if user_id and body.real_name:
+        from deeptutor.edu.db import EduDB
+
+        EduDB().create_student_profile(user_id, body.real_name)
+
     from deeptutor.multi_user.identity import set_must_change_password
 
     set_must_change_password(body.username, True)
     logger.info(
-        "Admin '%s' created user '%s' (role=%r, preset=%r)",
+        "Admin '%s' created user '%s' (role=%r, preset=%r, edu_role=%r, real_name=%r)",
         actor,
         body.username,
         role,
         preset,
+        body.edu_role,
+        body.real_name,
     )
     return {
         "ok": True,
@@ -1810,6 +1885,7 @@ def _create_admin_user(
         "is_admin": False,
         "preset": preset,
         "must_change_password": True,
+        "edu_role": body.edu_role or "",
     }
 
 
@@ -1964,6 +2040,14 @@ def _delete_admin_user(username: str, current: TokenPayload | None) -> tuple[int
         from deeptutor.multi_user.identity import delete_avatar_file
 
         delete_avatar_file(user_id)
+        # 教育扩展：edu 叠加层档案随账号一并清理（幂等；ParentLink 属
+        # 学生-家长关系表，由教师绑定页管理，此处不处理）
+        from deeptutor.edu.db import EduDB
+
+        edu_db = EduDB()
+        edu_db.delete_teacher_profile(user_id)
+        edu_db.delete_parent_profile(user_id)
+        edu_db.delete_student_profile(user_id)
 
     actor = current.username if current else "local"
     logger.info("Admin '%s' deleted user '%s'", actor, username)
@@ -2030,6 +2114,42 @@ async def update_user_role(
         f"Admin '{current.username if current else 'local'}' set '{username}' role to {body.role!r}"
     )
     return {"ok": True, "username": username, "role": body.role}
+
+
+@router.put("/users/{username}/edu-role", status_code=status.HTTP_200_OK)
+async def update_user_edu_role(
+    username: str,
+    body: SetEduRoleRequest,
+    current: TokenPayload = Depends(require_admin),
+) -> dict:
+    """Bind or unbind a user's edu role (teacher/parent). Requires admin.
+
+    ``edu_role=None`` unbinds both profiles. Admin accounts cannot hold edu
+    roles (their access is already unrestricted), so binding to an admin is
+    rejected.
+    """
+    info = get_user_info(username)
+    if info is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    if str(info.get("role") or "") == "admin":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot bind an edu role to an admin user",
+        )
+    user_id = str(info.get("id") or "")
+    if not user_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="User has no id")
+
+    from deeptutor.edu.db import EduDB
+
+    EduDB().set_edu_role(user_id, username, body.edu_role)
+    logger.info(
+        "Admin '%s' set '%s' edu role to %r",
+        current.username if current else "local",
+        username,
+        body.edu_role,
+    )
+    return {"ok": True, "username": username, "edu_role": body.edu_role}
 
 
 @router.put("/users/{username}/password", status_code=status.HTTP_200_OK)

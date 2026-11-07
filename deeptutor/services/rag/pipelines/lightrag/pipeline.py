@@ -606,6 +606,69 @@ class LightRagPipeline:
                 exc_info=True,
             )
 
+    async def repair_version(
+        self, kb_name: str, version_path: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        """Re-run failed documents of one existing version directory in place.
+
+        Unlike :meth:`initialize` (a full rebuild into a fresh version-N
+        directory), this reuses the given version directory as-is: FAILED
+        documents are reset to PENDING (the SDK's own LR2 §7.3 rules) and the
+        pipeline processes only those, so already-successful analyses resolve
+        from that directory's LLM response cache without new model calls.
+
+        Returns a summary dict with ``failed_count`` / ``reset_count`` /
+        ``processed`` / ``remaining_failed`` so callers can report the repair
+        outcome.
+        """
+        self._ensure_available()
+        kb_dir = resolve_kb_dir(self.kb_base_dir, kb_name)
+        version_dir = Path(version_path)
+        if not version_dir.is_dir():
+            raise FileNotFoundError(
+                f"Index version directory does not exist: {version_dir}"
+            )
+        if version_dir.parent != kb_dir or not version_dir.name.startswith("version-"):
+            raise ValueError(
+                f"'{version_path}' is not an index version directory of '{kb_name}'"
+            )
+
+        from . import compat
+
+        async def job(io_bridge: OwnerLoopBridge) -> dict[str, Any]:
+            io_bridge.raise_if_cancelled()
+            rag = engine.build_rag(version_dir, io_bridge=io_bridge)
+            try:
+                await engine.initialize(rag)
+                failed_count = await compat.count_failed_documents(rag)
+                if failed_count == 0:
+                    # Nothing to repair, but ensure the version carries a
+                    # published meta (a previous repair may have left it
+                    # unpublished) so retrieval treats it as ready.
+                    if storage.has_output(version_dir):
+                        storage.write_meta(version_dir)
+                    return {
+                        "failed_count": 0,
+                        "reset_count": 0,
+                        "processed": 0,
+                        "remaining_failed": 0,
+                    }
+                reset_count = await compat.reset_failed_documents(rag)
+                await rag.apipeline_process_enqueue_documents()
+                remaining = await compat.count_failed_documents(rag)
+                if remaining == 0 and storage.has_output(version_dir):
+                    storage.write_meta(version_dir)
+                return {
+                    "failed_count": failed_count,
+                    "reset_count": reset_count,
+                    "processed": failed_count - remaining,
+                    "remaining_failed": remaining,
+                }
+            finally:
+                await engine.finalize(rag, cancel_pending=False)
+
+        return await run_in_worker_loop(job)
+
     async def search(self, query: str, kb_name: str, **kwargs) -> Dict[str, Any]:
         kb_dir = resolve_kb_dir(self.kb_base_dir, kb_name)
         root_dir = storage.latest_published_root(kb_dir)

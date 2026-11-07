@@ -18,6 +18,7 @@ export {
   probeWeKnora,
   readErrorDetail,
   reindexKnowledgeBase,
+  repairVersionKnowledgeBase,
   getReindexConfig,
   type LightRagRebuildConfig,
   retryKnowledgeBase,

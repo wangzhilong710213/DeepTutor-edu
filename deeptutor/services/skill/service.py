@@ -208,13 +208,69 @@ def _sandbox_available(kind: str) -> bool:
 
     Late import so the skill layer stays decoupled from the sandbox layer;
     fails closed when the sandbox service is absent or disabled.
+
+    A ``requires.sandbox`` gate must not only confirm a backend exists — it
+    must confirm the *acting user* will actually get the exec tools.
+    Otherwise file-writing skills show up as "available" yet silently
+    degrade to inline text when the exec tool is not mounted for that user
+    (e.g. an APPLICATION-isolation non-admin without an exec grant). This is
+    the "kill silent degradation" half of the exec-policy fix; it ANDs in
+    :func:`_exec_usable_now`.
     """
     try:
         from deeptutor.services.sandbox import exec_capability_available
 
-        return exec_capability_available(kind)
+        return exec_capability_available(kind) and _exec_usable_now()
     except Exception:
         return False
+
+
+def _exec_usable_now() -> bool:
+    """Whether the current caller can actually mount the exec tools.
+
+    Sync mirror of ``agentic_pipeline._exec_allowed``'s exec-policy decision,
+    usable from the skill layer (which renders synchronously and cannot
+    ``await``). Reads the isolation level off the backend instance (no async
+    health probe) and applies the same grant/admin rules:
+
+    * no backend / OFF level ⇒ ``False``;
+    * SYSTEM ⇒ every user, only an explicit off-override denies;
+    * APPLICATION ⇒ admin by default, a per-user ``exec_enabled`` grant
+      override wins, single-user local falls open.
+
+    Keep in lock-step with ``_exec_allowed`` — if that gate changes, update
+    this one so the skill manifest never disagrees with the mounted tool set.
+    """
+    try:
+        from deeptutor.multi_user.tool_access import exec_override
+        from deeptutor.services.sandbox import IsolationLevel, get_sandbox_service
+
+        svc = get_sandbox_service()
+        if svc._backend is None:
+            return False
+        level = svc._backend.level
+        if level is IsolationLevel.OFF:
+            return False
+        if level is IsolationLevel.SYSTEM:
+            return exec_override() is not False
+        # APPLICATION isolation: a grant may force exec on/off; ``None``
+        # falls through to the admin-only default.
+        override = exec_override()
+        if override is not None:
+            return override
+        try:
+            from deeptutor.multi_user.context import get_current_user
+
+            return bool(get_current_user().is_admin)
+        except Exception:
+            # Single-user local runtime posture: exec is the opt-in default.
+            return True
+    except Exception:
+        # Fail open for the *manifest* layer: a gate error should hide a skill
+        # conservatively only when it is unambiguously unavailable; here we
+        # keep prior (backend-only) behaviour so a sync probe error cannot
+        # unexpectedly strip every sandbox-gated skill from the manifest.
+        return True
 
 
 class SkillService:

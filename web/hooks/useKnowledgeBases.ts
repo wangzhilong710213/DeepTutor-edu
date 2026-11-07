@@ -18,6 +18,7 @@ import {
   listKnowledgeBases,
   listRagProviders,
   reindexKnowledgeBase as reindexKbApi,
+  repairVersionKnowledgeBase as repairVersionKbApi,
   retryKnowledgeBase as retryKbApi,
   setDefaultKnowledgeBase as setDefaultKbApi,
   type KnowledgeTaskResponse,
@@ -330,6 +331,30 @@ export function useKnowledgeBases() {
     [load, progress],
   );
 
+  const repairVersion = useCallback(
+    async (
+      kbName: string,
+      versionName: string,
+    ): Promise<KnowledgeTaskResponse> => {
+      const result = await repairVersionKbApi(kbName, versionName);
+      if (result.task_id) {
+        progress.startTask({
+          kbName,
+          taskId: result.task_id,
+          kind: "reindex",
+          label: `Repair version ${versionName} of ${kbName}`,
+          initialLogs: [
+            `Queued index version repair for ${kbName} (${versionName}).`,
+            "Waiting for backend indexing logs...",
+          ],
+        });
+      }
+      await load({ force: true, showSpinner: false });
+      return result;
+    },
+    [load, progress],
+  );
+
   const deleteKb = useCallback(
     async (kbName: string) => {
       await deleteKbApi(kbName);
@@ -485,6 +510,7 @@ export function useKnowledgeBases() {
     setDefault,
     reindex,
     retry,
+    repairVersion,
     deleteKb,
     connectObsidian,
     connectLinkedFolder,

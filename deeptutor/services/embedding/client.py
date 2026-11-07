@@ -289,19 +289,68 @@ class EmbeddingClient:
 
         return all_embeddings
 
-    def embed_sync(self, texts: List[str]) -> List[List[float]]:
+    def embed_sync(self, texts: List[str], timeout: Optional[float] = None) -> List[List[float]]:
+        """Blocking embedding call for sync contexts (CLI, worker threads).
+
+        Args:
+            texts: the texts to embed.
+            timeout: hard ceiling in seconds for the *call* (not the HTTP
+                connection). The request runs in a daemon thread with its own
+                event loop; when it does not finish in time a
+                ``concurrent.futures.TimeoutError`` is raised and the request
+                keeps running in the background until the provider responds
+                (daemon thread — never blocks interpreter exit). Callers that
+                must not stall (e.g. the IAE signal layer) should pass a
+                small value here.
+
+        Returns:
+            The embedding vectors.
+
+        Raises:
+            concurrent.futures.TimeoutError: when *timeout* elapses before
+                the request completes.
+        """
         import asyncio
 
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return asyncio.run(self.embed(texts))
+        if timeout is None:
+            # Preserve upstream behaviour exactly: run inline when no loop is
+            # active, otherwise bridge through a worker thread.
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                return asyncio.run(self.embed(texts))
 
+            import concurrent.futures
+
+            with concurrent.futures.ThreadPoolExecutor() as executor:
+                future = executor.submit(asyncio.run, self.embed(texts))
+                return future.result()
+
+        # Bounded path (edu / IAE): a daemon thread plus a queue so a hung
+        # provider can never block the caller past ``timeout``.
         import concurrent.futures
+        import queue as _queue
+        import threading
 
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            future = executor.submit(asyncio.run, self.embed(texts))
-            return future.result()
+        result_queue: _queue.Queue[tuple[str, object]] = _queue.Queue(maxsize=1)
+
+        def _run() -> None:
+            try:
+                result_queue.put(("ok", asyncio.run(self.embed(texts))))
+            except Exception as exc:  # noqa: BLE001 - surfaced to the caller
+                result_queue.put(("err", exc))
+
+        worker = threading.Thread(target=_run, daemon=True, name="embed-sync")
+        worker.start()
+        try:
+            tag, value = result_queue.get(timeout=timeout)
+        except _queue.Empty:
+            raise concurrent.futures.TimeoutError(
+                f"Embedding request did not complete within {timeout}s"
+            ) from None
+        if tag == "err":
+            raise value  # type: ignore[misc]
+        return value  # type: ignore[return-value]
 
 
 _client: Optional[EmbeddingClient] = None

@@ -142,7 +142,7 @@ class UnifiedContext:
     knowledge_bases: list[str] = field(default_factory=list)
     attachments: list[Attachment] = field(default_factory=list)
     config_overrides: dict[str, Any] = field(default_factory=dict)
-    language: str = "en"
+    language: str = "zh"
     memory_context: str = ""
     learning_journal_context: str = ""
     persona_context: str = ""

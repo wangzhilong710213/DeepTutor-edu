@@ -43,6 +43,19 @@ class SummaryPayload(BaseModel):
     key_points: list[str] = Field(default_factory=list)
 
 
+class NarrationScript(BaseModel):
+    """Spoken script for the video's voice-over.
+
+    Separate from ``ConceptAnalysis.narrative_steps``, which are director notes
+    for building the animation rather than words to be read aloud.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    sentences: list[str] = Field(default_factory=list)
+    estimated_seconds: float = 0.0
+
+
 class RenderedArtifact(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -83,11 +96,16 @@ class RenderResult(BaseModel):
     retry_history: list[RetryAttempt] = Field(default_factory=list)
     visual_review: VisualReviewResult | None = None
     workspace_items: list[dict] = Field(default_factory=list)
+    # Post-render narration status: "ok" (voiced clip produced),
+    # "skipped" (nothing to speak / no TTS), or "failed" (TTS/mux error,
+    # silent artifact kept). Empty for results produced before this feature.
+    narration_status: str = ""
 
 
 __all__ = [
     "ConceptAnalysis",
     "GeneratedCode",
+    "NarrationScript",
     "RenderResult",
     "RenderedArtifact",
     "RetryAttempt",

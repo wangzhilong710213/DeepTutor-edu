@@ -228,24 +228,92 @@ def read_book_entities() -> list[Entity]:
         title = m.get("title", "") or ""
         description = m.get("description", "") or ""
         # Pull page titles + chapter outline from spine for L2 to chew on.
+        # The spine stores chapters (each with page_ids), not a flat page
+        # list; page titles live in pages/<pg>.json. Fall back to the raw
+        # id when a page file is missing or unreadable.
         spine_path = entry / "spine.json"
         page_titles: list[str] = []
+        page_ids: list[str] = []
         if spine_path.exists():
             try:
                 spine = json.loads(spine_path.read_text(encoding="utf-8"))
-                page_titles = [
-                    str(p.get("title") or p.get("id") or "")
-                    for p in (spine.get("pages") or [])
-                    if isinstance(p, dict)
+                page_ids = [
+                    str(pid)
+                    for ch in (spine.get("chapters") or [])
+                    if isinstance(ch, dict)
+                    for pid in (ch.get("page_ids") or [])
                 ]
+                pages_dir = entry / "pages"
+                page_titles = []
+                for pid in page_ids:
+                    page_path = pages_dir / f"{pid}.json"
+                    try:
+                        p = json.loads(page_path.read_text(encoding="utf-8"))
+                        page_titles.append(str(p.get("title") or pid))
+                    except (OSError, json.JSONDecodeError):
+                        page_titles.append(pid)
             except (OSError, json.JSONDecodeError):
                 page_titles = []
+        # Reader activity (progress.json) is what makes a book's L2 summary
+        # about *learning* rather than just "a book exists": quiz
+        # attempts (with right/wrong outcomes), bookmarks, weak chapters.
+        # Its content and fingerprint are folded in so activity actually
+        # moves the L2 cursor; absence falls back to the pre-activity
+        # fingerprint so older books don't re-ingest every update.
+        progress_path = entry / "progress.json"
+        progress: dict = {}
+        progress_fingerprint = ""
+        progress_content = ""
+        if progress_path.exists():
+            try:
+                progress = json.loads(progress_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                progress = {}
+            if progress:
+                attempts = [
+                    a
+                    for a in (progress.get("quiz_attempts") or [])
+                    if isinstance(a, dict)
+                ]
+                progress_fingerprint = _sha1(
+                    progress.get("bookmarked_page_ids"),
+                    progress.get("weak_chapters"),
+                    [
+                        (a.get("question_id"), a.get("user_answer"), a.get("is_correct"))
+                        for a in attempts
+                    ],
+                )
+                activity_lines = [
+                    f"## Reading\n"
+                    f"visited: {len(progress.get('visited_page_ids') or [])} pages; "
+                    f"bookmarked: {progress.get('bookmarked_page_ids') or []}; "
+                    f"weak_chapters: {progress.get('weak_chapters') or []}"
+                ]
+                if attempts:
+                    q_lines = [
+                        "- {qid} ({bid}): answered {ans}, {verdict}".format(
+                            qid=str(a.get("question_id") or "?"),
+                            bid=str(a.get("block_id") or "?"),
+                            ans=str(a.get("user_answer") or "?"),
+                            verdict=(
+                                "wrong"
+                                if a.get("is_correct") is False
+                                else "correct"
+                                if a.get("is_correct") is True
+                                else "ungraded"
+                            ),
+                        )
+                        for a in attempts
+                    ]
+                    activity_lines.append("## Quiz attempts\n" + "\n".join(q_lines))
+                progress_content = "\n\n".join(activity_lines)
         content = "\n\n".join(
             part
             for part in (
                 f"# {title}",
                 description,
                 "## Pages\n" + "\n".join(f"- {p}" for p in page_titles) if page_titles else "",
+                progress_content,
             )
             if part
         )
@@ -261,8 +329,17 @@ def read_book_entities() -> list[Entity]:
                     "chapter_count": m.get("chapter_count", 0),
                     "knowledge_bases": m.get("knowledge_bases", []),
                     "status": m.get("status", ""),
+                    "quiz_attempt_count": len(progress.get("quiz_attempts") or []),
+                    "bookmarked": len(progress.get("bookmarked_page_ids") or []),
+                    "weak_chapters": len(progress.get("weak_chapters") or []),
                 },
-                fingerprint=_sha1(title, description, m.get("updated_at"), len(page_titles)),
+                fingerprint=_sha1(
+                    title,
+                    description,
+                    m.get("updated_at"),
+                    len(page_titles),
+                    progress_fingerprint,
+                ),
             )
         )
     return out
@@ -377,7 +454,7 @@ def read_partner_entities() -> list[Entity]:
     neither side scans another user's relationship-state directory.
     """
     from deeptutor.multi_user.context import get_current_user
-    from deeptutor.multi_user.partner_access import assigned_partner_ids
+    from deeptutor.multi_user.partner_access import assigned_partner_ids, partner_owner_id
     from deeptutor.multi_user.paths import get_admin_path_service
 
     user = get_current_user()
@@ -391,14 +468,23 @@ def read_partner_entities() -> list[Entity]:
     if not partners_root.exists():
         return []
 
-    allowed = None if user.is_admin else assigned_partner_ids(user.id)
+    # Non-admin users can see their own partner sessions: sessions written by
+    # users they own (owner path, mirrors can_use_partner) plus sessions of
+    # partners an admin has assigned to them (grant path). The owner path is
+    # checked per-partner below (owner_id is read from the live registry)
+    # rather than pre-collecting a set, so a partner created or re-owned after
+    # this call is still visible without caching.
+    granted = assigned_partner_ids(user.id) if not user.is_admin else None
     out: list[Entity] = []
     for partner_dir in sorted(partners_root.iterdir()):
         if not partner_dir.is_dir():
             continue
         partner_id = partner_dir.name
-        if allowed is not None and partner_id not in allowed:
-            continue
+        if granted is not None and partner_id not in granted:
+            # Owner path: a partner the user themselves created is always
+            # visible to its owner regardless of grant assignment.
+            if partner_owner_id(partner_id) != user.id:
+                continue
         sessions_dir = (
             partner_dir / "sessions"
             if user.is_admin

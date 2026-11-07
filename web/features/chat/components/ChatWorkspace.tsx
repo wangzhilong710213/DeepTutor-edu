@@ -61,9 +61,12 @@ import {
   GeogebraTabProvider,
   useGeogebraTabOpener,
 } from "@/context/GeogebraTabContext";
-import { Archive, PanelRight } from "lucide-react";
+import { Archive, GraduationCap, PanelRight } from "lucide-react";
 import ChatSessionMenu from "@/features/chat/components/ChatSessionMenu";
 import HeaderActionButton from "@/features/chat/components/HeaderActionButton";
+import JoinClassModal from "@/components/edu/JoinClassModal";
+import { useAuthStatus } from "@/hooks/useAuthStatus";
+import { useTeacherStatus } from "@/hooks/useTeacherStatus";
 import { ChatLocation } from "@/features/chat/components/ChatLocation";
 import { CrumbRename } from "@/components/layout/LocationCrumbs";
 import { PageBarSlot, usePageBarOffers } from "@/components/layout/PageChrome";
@@ -275,6 +278,10 @@ export default function ChatWorkspace() {
   const { router, sessionId: sessionIdParam } = useChatRouteSession();
   const requestedWorkspaceId = useActiveWorkspaceId() || null;
   const { t } = useTranslation();
+  // Edu extension: gate the "join a class" entry to authenticated non-teacher,
+  // non-admin accounts (admins are implicitly teachers on the backend).
+  const { authenticated: authAuthenticated, isAdmin: authIsAdmin, learningPolicy } = useAuthStatus();
+  const { isTeacher } = useTeacherStatus();
   const {
     capabilities,
     visibleCapabilities,
@@ -540,6 +547,8 @@ export default function ChatWorkspace() {
     capabilityConfigConfirmed,
   ]);
   const [showSaveModal, setShowSaveModal] = useState(false);
+  // Edu extension: join-a-class dialog (entry visible to learners only).
+  const [showJoinClassModal, setShowJoinClassModal] = useState(false);
   const [showNotebookPicker, setShowNotebookPicker] = useState(false);
   const [showBookPicker, setShowBookPicker] = useState(false);
   const [showReadingPicker, setShowReadingPicker] = useState(false);
@@ -2671,6 +2680,14 @@ export default function ChatWorkspace() {
                 ) : null}
               </PageBarSlot>
               <PageBarSlot name="actions" className="flex shrink-0 items-center gap-0.5">
+                {authAuthenticated && !authIsAdmin && !isTeacher && (
+                  <HeaderActionButton
+                    onClick={() => setShowJoinClassModal(true)}
+                    icon={GraduationCap}
+                    label={t("Join a class")}
+                    title={t("Enter the invite code your teacher gave you.")}
+                  />
+                )}
                 <PageCustomizeButton page="chat" capabilities={visibleCapabilities} compact />
                 <HeaderActionButton
                   onClick={() => viewerPanelRef.current?.openMarkdownNoteTab()}
@@ -2958,6 +2975,7 @@ export default function ChatWorkspace() {
                 onClearPersona={handleClearPersona}
                 personaSelection={state.personaSelection}
                 onPersonaSelectionChange={setPersonaSelection}
+                personaLocked={Boolean(learningPolicy?.lockedPersona)}
                 personaSelectorOpen={personaSelectorOpen}
                 onPersonaSelectorOpenChange={setPersonaSelectorOpen}
                 replyLanguageOverride={state.replyLanguageOverride}
@@ -3088,6 +3106,10 @@ export default function ChatWorkspace() {
               initialFiles={selectedMemoryFiles}
               onClose={handleCloseMemoryPicker}
               onApply={handleApplyMemoryFiles}
+            />
+            <JoinClassModal
+              open={showJoinClassModal}
+              onClose={() => setShowJoinClassModal(false)}
             />
             <SaveToNotebookModal
               open={showSaveModal}

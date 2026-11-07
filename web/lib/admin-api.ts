@@ -3,6 +3,13 @@ import type { AccountRole } from "@/lib/account-role";
 
 export type AccountPreset = "standard" | "learner" | "custom";
 
+/**
+ * Edu extension role. Orthogonal to the account role above: the account role
+ * decides admin elevation, this decides teacher/parent domain access and lives
+ * in edu.db (TeacherProfile / ParentProfile). "" = not bound.
+ */
+export type EduRole = "" | "teacher" | "parent";
+
 export interface UserRecord {
   id: string;
   username: string;
@@ -12,6 +19,8 @@ export interface UserRecord {
   /** Avatar marker: "", "icon:<name>:<color>", or "img:<version>". */
   avatar?: string;
   preset?: AccountPreset;
+  /** Edu extension role, resolved by the backend from edu.db. */
+  edu_role?: EduRole;
   book_permission?: {
     create: boolean;
     default: "none" | "read";
@@ -165,17 +174,26 @@ export interface CreatedUser {
   role: AccountRole;
   is_admin: boolean;
   preset: AccountPreset;
+  edu_role?: EduRole;
 }
 
 export async function createUser(
   username: string,
   password: string,
   preset: AccountPreset = "standard",
+  eduRole: EduRole = "",
+  realName?: string,
 ): Promise<CreatedUser> {
   const res = await apiFetch(apiUrl("/api/auth/users"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ username, password, preset }),
+    body: JSON.stringify({
+      username,
+      password,
+      preset,
+      ...(eduRole ? { edu_role: eduRole } : {}),
+      ...(realName?.trim() ? { real_name: realName.trim() } : {}),
+    }),
   });
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
@@ -189,4 +207,30 @@ export async function createUser(
     throw new Error(message);
   }
   return (await res.json()) as CreatedUser;
+}
+
+/** Edu extension: bind, rebind, or unbind a user's edu role. */
+export async function setUserEduRole(
+  username: string,
+  eduRole: EduRole,
+): Promise<void> {
+  const res = await apiFetch(
+    apiUrl(`/api/auth/users/${encodeURIComponent(username)}/edu-role`),
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ edu_role: eduRole || null }),
+    },
+  );
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    const detail = data?.detail;
+    const message =
+      typeof detail === "string"
+        ? detail
+        : Array.isArray(detail) && detail.length > 0 && detail[0]?.msg
+          ? String(detail[0].msg)
+          : "Failed to update edu role";
+    throw new Error(message);
+  }
 }

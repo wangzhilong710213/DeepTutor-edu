@@ -63,7 +63,8 @@ class TestUnifiedContext:
         assert ctx.knowledge_bases == []
         assert ctx.attachments == []
         assert ctx.config_overrides == {}
-        assert ctx.language == "en"
+        # This fork defaults the turn language to Chinese.
+        assert ctx.language == "zh"
         assert ctx.memory_context == ""
         assert ctx.source_manifest == ""
         assert ctx.metadata == {}

@@ -70,6 +70,23 @@ function listenForAuthBoundary(): void {
 }
 
 /**
+ * Surface 受限语义（learner 等带 learning_policy 的账号）：后端只放行
+ * ``allowed_surfaces`` 列出的 server surface（chat/reading 根）。null =
+ * 不受限（admin / standard 无 grant / auth disabled 本地单用户）。
+ *
+ * 空/缺省 ``allowed_surfaces`` 回落 ["chat", "reading"] —— 与后端
+ * ``assert_learning_surface`` 的默认值一致（deeptutor/multi_user/learning_access.py）。
+ */
+export function learningSurfacesFrom(
+  status: Pick<AuthStatus, "learning_policy"> | null | undefined,
+): string[] | null {
+  const policy = status?.learning_policy;
+  if (!policy) return null;
+  const allowed = policy.allowed_surfaces;
+  return allowed && allowed.length > 0 ? allowed : ["chat", "reading"];
+}
+
+/**
  * Call the backend to check whether the current session is authenticated.
  * Returns null on network error so callers can decide how to handle it.
  */

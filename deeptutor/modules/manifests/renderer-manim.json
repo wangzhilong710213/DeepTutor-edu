@@ -19,6 +19,8 @@
           "concept_design",
           "code_generation",
           "code_retry",
+          "narration_script",
+          "narration",
           "summary",
           "render_output"
         ],

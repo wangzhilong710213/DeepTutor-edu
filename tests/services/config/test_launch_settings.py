@@ -103,7 +103,8 @@ def test_launch_settings_creates_default_system_json_without_dotenv_migration(
     assert settings.backend_port == 8001
     assert settings.frontend_port == 3782
     assert settings.system_json_path.exists()
-    assert settings.language == "en"
+    # This fork defaults the interface language to Chinese (DEFAULT_LANGUAGE="zh").
+    assert settings.language == "zh"
 
 
 def test_launch_settings_allows_process_env_as_deployment_override(

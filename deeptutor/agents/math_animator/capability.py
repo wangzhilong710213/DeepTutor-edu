@@ -129,6 +129,14 @@ class MathAnimatorCapability(TurnCapability):
                 metadata={"trace_layer": "summary"},
             )
 
+        async def _on_narration_progress(message: str, raw: bool) -> None:
+            await stream.progress(
+                message=message,
+                source=self.name,
+                stage="narration",
+                metadata={"trace_layer": "raw" if raw else "summary"},
+            )
+
         stage_start = time.perf_counter()
         async with stream.stage("code_retry", source=self.name):
             await stream.progress(
@@ -152,6 +160,79 @@ class MathAnimatorCapability(TurnCapability):
                 on_retry_status=_on_retry_status,
             )
         timings["code_retry"] = round(time.perf_counter() - stage_start, 3)
+
+        # Write the spoken script against the *rendered* length: the number of
+        # sentences it may contain depends on how long the clip turned out.
+        narration_sentences: list[str] = []
+        stage_start = time.perf_counter()
+        async with stream.stage("narration_script", source=self.name):
+            if request_config.output_mode == "video":
+                try:
+                    from deeptutor.agents.math_animator.narration import probe_duration
+                    from deeptutor.services.path_service import get_path_service
+
+                    video_artifact = next(
+                        (a for a in render_result.artifacts if a.type == "video"),
+                        None,
+                    )
+                    clip_seconds = 0.0
+                    if video_artifact is not None:
+                        video_path = (
+                            get_path_service().get_agent_dir("math_animator")
+                            / turn_id
+                            / "artifacts"
+                            / video_artifact.filename
+                        )
+                        if video_path.exists():
+                            clip_seconds = probe_duration(video_path)
+                    await stream.progress(
+                        message=i18n.t(
+                            "writing_narration",
+                            "Writing the narration script for the rendered clip.",
+                        ),
+                        source=self.name,
+                        stage="narration_script",
+                    )
+                    script = await pipeline.run_narration_script(
+                        user_input=context.user_message,
+                        analysis=analysis,
+                        video_duration=clip_seconds,
+                    )
+                    narration_sentences = list(script.sentences)
+                except Exception as exc:  # noqa: BLE001 - script is optional
+                    # A failed script must not fail the turn: narration falls
+                    # back to the director notes, and the video still ships.
+                    await stream.progress(
+                        message=i18n.t(
+                            "narration_script_failed",
+                            "Narration script unavailable; falling back to "
+                            "the animation outline.",
+                        ),
+                        source=self.name,
+                        stage="narration_script",
+                        metadata={"error": str(exc)[:200]},
+                    )
+        timings["narration_script"] = round(time.perf_counter() - stage_start, 3)
+
+        stage_start = time.perf_counter()
+        async with stream.stage("narration", source=self.name):
+            if request_config.output_mode == "video":
+                await stream.progress(
+                    message=i18n.t(
+                        "narrating",
+                        "Adding narration audio track to the rendered video.",
+                    ),
+                    source=self.name,
+                    stage="narration",
+                )
+                render_result = await pipeline.run_narration(
+                    turn_id=turn_id,
+                    analysis=analysis,
+                    render_result=render_result,
+                    narration_sentences=narration_sentences,
+                    on_narration_progress=_on_narration_progress,
+                )
+        timings["narration"] = round(time.perf_counter() - stage_start, 3)
 
         stage_start = time.perf_counter()
         async with stream.stage("summary", source=self.name):
@@ -211,6 +292,7 @@ class MathAnimatorCapability(TurnCapability):
                     "retry_history": [item.model_dump() for item in render_result.retry_history],
                     "source_code_path": render_result.source_code_path,
                     "visual_review": visual_review.model_dump() if visual_review else None,
+                    "narration_status": render_result.narration_status,
                 },
                 "analysis": analysis.model_dump(),
                 "design": design.model_dump(),

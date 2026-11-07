@@ -8,8 +8,58 @@ import time
 
 from lightrag.parser.base import BaseParser
 
-from .ingress import IngressError, load_verified_bundle
+from .ingress import IngressError, _open_for_long_path, load_verified_bundle
 from .sidecar import build_ir
+
+
+# ── Windows MAX_PATH patch ────────────────────────────────────────────────────
+# LightRAG's sidecar writer uses shutil.copyfile() which calls open(dst, 'wb')
+# internally. On Windows, plain open() hits the 260-char MAX_PATH limit and
+# raises FileNotFoundError even when the parent directory exists. Our ingress
+# layer already has _open_for_long_path() (\\?\ prefix workaround) for bundle
+# operations, but the sidecar writer is in the third-party lightrag SDK and
+# cannot be modified directly. We monkey-patch it at import time so that asset
+# materialization during LightRAG parsing also survives long paths.
+
+
+def _patch_lightrag_sidecar_for_long_paths() -> None:
+    """Replace ``shutil.copyfile`` in ``lightrag.sidecar.writer`` with a
+    long-path-aware variant that delegates file opens to
+    :func:`_open_for_long_path`.
+
+    Only the *destination* side needs the patch — source files are read from
+    the bundle (path length ~248 chars in the worst case observed), well within
+    MAX_PATH. The target path under ``__parsed__/<name>.parsed/<name>.blocks.assets/``
+    can exceed 260 chars when the document name is long (Chinese characters) and
+    the KB lives deep in the user directory tree.
+    """
+    import shutil as _orig_shutil
+
+    def _longpath_copyfile(
+        src: str | Path, dst: str | Path, *, follow_symlinks: bool = True
+    ) -> None:
+        if not follow_symlinks:
+            raise NotImplementedError(
+                "follow_symlinks=False is not supported by the long-path copy"
+            )
+        src_p = Path(src)
+        dst_p = Path(dst)
+        with _open_for_long_path(src_p, "rb") as fsrc, _open_for_long_path(
+            dst_p, "xb"
+        ) as fdst:
+            _orig_shutil.copyfileobj(fsrc, fdst, length=1024 * 1024)
+
+    try:
+        from lightrag.sidecar import writer as _sw  # type: ignore[attr-defined]
+
+        _sw.shutil.copyfile = _longpath_copyfile  # type: ignore[attr-defined]
+    except ImportError:
+        # lightrag not installed — nothing to patch
+        pass
+
+
+_patch_lightrag_sidecar_for_long_paths()
+del _patch_lightrag_sidecar_for_long_paths
 
 
 class DeepTutorParser(BaseParser):

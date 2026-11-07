@@ -4087,6 +4087,119 @@ async def run_reindex_task(
             task_stream_manager.emit_failed(task_id, error_msg, **failure_metadata)
 
 
+async def run_repair_version_task(
+    kb_name: str, base_dir: str, task_id: str, version_name: str
+) -> None:
+    """Repair one LightRAG index version in place, reusing its LLM cache.
+
+    FAILED documents are reset to PENDING and re-processed inside the same
+    version directory; successful work is cache-hit instead of re-invoked.
+    """
+    task_manager = TaskIDManager.get_instance()
+    task_stream_manager = get_task_stream_manager()
+    task_stream_manager.ensure_task(task_id)
+
+    with capture_task_logs(task_id):
+        try:
+            base_path = Path(base_dir)
+            kb_dir = base_path / kb_name
+            version_dir = kb_dir / version_name
+
+            _task_log(
+                task_id,
+                f"Repairing index version '{version_name}' of '{kb_name}' "
+                f"in place ({version_dir})",
+            )
+
+            progress_tracker = ProgressTracker(kb_name, base_path)
+            progress_tracker.task_id = task_id
+            progress_tracker.update(
+                ProgressStage.PROCESSING_DOCUMENTS,
+                message_key=(
+                    "Repairing failed documents of index version {{version}}..."
+                ),
+                message_params={"version": version_name},
+                current=0,
+                total=1,
+            )
+
+            from deeptutor.services.rag.pipelines.lightrag.pipeline import (
+                LightRagPipeline,
+            )
+
+            pipeline = LightRagPipeline(kb_base_dir=str(base_path))
+            result = await pipeline.repair_version(
+                kb_name=kb_name, version_path=str(version_dir)
+            )
+
+            failed_count = int(result.get("failed_count") or 0)
+            reset_count = int(result.get("reset_count") or 0)
+            remaining = int(result.get("remaining_failed") or 0)
+            _task_log(
+                task_id,
+                f"Version repair of '{kb_name}' complete: {failed_count} failed, "
+                f"{reset_count} reset, {remaining} remaining failed",
+                level="success" if remaining == 0 else "warning",
+            )
+
+            completed_at = datetime.now().isoformat()
+            metadata_file = kb_dir / "metadata.json"
+            try:
+                metadata = {}
+                if metadata_file.exists():
+                    with open(metadata_file, encoding="utf-8") as handle:
+                        loaded_metadata = json.load(handle)
+                    if isinstance(loaded_metadata, dict):
+                        metadata = loaded_metadata
+                metadata["last_updated"] = completed_at
+                metadata["last_indexed_action"] = "repair"
+                metadata["last_repaired_version"] = version_name
+                atomic_write_json(metadata_file, metadata)
+            except Exception as meta_err:
+                logger.warning(
+                    "Failed to update repair metadata for '%s': %s",
+                    kb_name,
+                    meta_err,
+                )
+
+            progress_tracker.update(
+                ProgressStage.COMPLETED,
+                "Index version repair complete",
+                current=1,
+                total=1,
+                indexed_count=failed_count - remaining,
+                index_changed=True,
+                index_action="repair",
+            )
+            task_manager.update_task_status(task_id, "completed")
+            task_stream_manager.emit_complete(
+                task_id,
+                f"Index version repair of '{kb_name}' complete "
+                f"({failed_count - remaining}/{failed_count} recovered)",
+            )
+        except Exception as e:
+            import traceback as _tb
+
+            error_msg = str(e)
+            trace = _tb.format_exc()
+            failure_metadata = _exception_failure_metadata(e)
+            _task_log(task_id, f"Version repair failed: {error_msg}", level="error")
+            _server_task_trace(task_id, trace)
+            task_manager.update_task_status(task_id, "error", error=error_msg)
+            try:
+                ProgressTracker(kb_name, Path(base_dir)).update(
+                    ProgressStage.ERROR,
+                    f"Version repair failed: {error_msg}",
+                    error=error_msg,
+                    **failure_metadata,
+                )
+            except Exception:
+                pass
+            task_stream_manager.emit_failed(task_id, error_msg, **failure_metadata)
+
+
+
+
 @router.get("/knowledge-bases/{kb_name}/reindex-config")
 async def get_reindex_config(kb_name: str, embedding_model: str = "") -> dict[str, Any]:
     """Read selected embedding and current role defaults for rebuild confirmation."""
@@ -4382,6 +4495,82 @@ async def get_indexing_readiness(kb_name: str):
         ),
         "note": "Readiness checks configuration and local prerequisites; runtime downloads, resource limits and provider responses can still fail.",
     }
+
+
+@router.post("/knowledge-bases/{kb_name}/versions/{version_name}/repair")
+async def repair_version_knowledge_base(
+    kb_name: str,
+    version_name: str,
+    background_tasks: BackgroundTasks,
+):
+    """Repair one existing index version in place (same-directory re-run).
+
+    FAILED documents of the given version directory are reset to PENDING and
+    re-processed inside that same directory. Already-successful items resolve
+    from the directory's LLM response cache, so only genuinely failed content
+    is re-analyzed. Prior versions and the regular re-index path are untouched.
+
+    ``version_name`` must be the directory basename (``version-N``) as reported
+    by the index-versions listing.
+    """
+    try:
+        manager, kb_name, kb_base_dir = _writable_kb(kb_name)
+        kb_entry = _load_kb_entry_or_404(manager, kb_name)
+        _assert_not_connected_kb(kb_name, kb_entry)
+        kb_provider = _validate_registered_provider(
+            kb_entry.get("rag_provider") or DEFAULT_PROVIDER
+        )
+        if kb_provider != LIGHTRAG_PROVIDER:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Version repair is only available for LightRAG knowledge "
+                    f"bases; '{kb_name}' uses {kb_provider}."
+                ),
+            )
+
+        kb_dir = kb_base_dir / kb_name
+        if not re.fullmatch(r"version-\d+", version_name):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid version name '{version_name}'; expected 'version-N'.",
+            )
+        version_dir = kb_dir / version_name
+        if not version_dir.is_dir():
+            raise HTTPException(
+                status_code=404,
+                detail=f"Index version '{version_name}' does not exist for '{kb_name}'.",
+            )
+
+        task_id = _build_unique_task_id("kb_repair", kb_name)
+        get_task_stream_manager().ensure_task(task_id)
+
+        _mark_kb_queued_for_processing(
+            manager, kb_name, task_id, "Queueing version repair...", status="initializing"
+        )
+
+        background_tasks.add_task(
+            run_repair_version_task,
+            kb_name=kb_name,
+            base_dir=str(kb_base_dir),
+            task_id=task_id,
+            version_name=version_name,
+        )
+
+        return {
+            "message": (
+                f"Repairing index version '{version_name}' of '{kb_name}' "
+                "in the background."
+            ),
+            "task_id": task_id,
+            "version_path": str(version_dir),
+            "noop": False,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to start version repair for '{kb_name}': {e}")
+        raise HTTPException(status_code=500, detail=format_exception_message(e))
 
 
 @router.get("/knowledge-bases/{kb_name}/progress")

@@ -1896,3 +1896,25 @@ export async function syncWebSources(kbName: string): Promise<WebSyncResult> {
   }
   return (await res.json()) as WebSyncResult;
 }
+
+/**
+ * Edu/local extension: re-run the FAILED documents of one index version
+ * in place, reusing that version directory's LLM analysis cache.
+ */
+export async function repairVersionKnowledgeBase(
+  name: string,
+  versionName: string,
+): Promise<KnowledgeTaskResponse> {
+  const res = await apiFetch(
+    apiUrl(
+      `/api/knowledge-bases/${encodeURIComponent(name)}/versions/${encodeURIComponent(versionName)}/repair`,
+    ),
+    { method: "POST" },
+  );
+  if (!res.ok) {
+    const detail = await readErrorDetail(res, `Version repair failed (${res.status})`);
+    throw new Error(withDockerUpgradeHint(detail, res.status, "Knowledge version repair"));
+  }
+  invalidateKnowledgeCaches();
+  return (await res.json()) as KnowledgeTaskResponse;
+}

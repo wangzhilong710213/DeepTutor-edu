@@ -79,6 +79,12 @@ class LoopOutcome:
     sources: list[dict[str, Any]] = field(default_factory=list)
     messages: list[dict[str, Any]] = field(default_factory=list)
     completed: bool = False
+    # ``reasoning_text`` holds the thinking-channel text of the *final*
+    # iteration (the one that produced ``final_text``). Intermediate
+    # iterations' reasoning is deliberately not retained so capabilities can
+    # fall back to parsing it without mixing in half-formed drafts from
+    # earlier ``THINK`` rounds.
+    reasoning_text: str = ""
 
 
 class LoopHost(Protocol):
@@ -221,6 +227,7 @@ async def run_agentic_loop(
     aggregated_sources: list[dict[str, Any]] = []
     final_text = ""
     final_label_seen = ""
+    final_reasoning_text = ""
     completed = False
     iterations_run = 0
     max_iter = max(1, max_iterations)
@@ -302,6 +309,7 @@ async def run_agentic_loop(
                 # would double-emit the text into the chat bubble.
                 await host.emit_final(step.text, final_meta)
             final_text = step.text
+            final_reasoning_text = step.reasoning_text
             final_label_seen = step.label
             completed = True
             break
@@ -399,6 +407,7 @@ async def run_agentic_loop(
         sources=aggregated_sources,
         messages=messages,
         completed=completed,
+        reasoning_text=final_reasoning_text,
     )
 
 

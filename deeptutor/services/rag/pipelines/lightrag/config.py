@@ -97,6 +97,29 @@ def _retry_classification(exc: Exception) -> tuple[bool, str]:
         return status_code in _RETRYABLE_HTTP_STATUS_CODES, f"http_{status_code}"
     if is_transient_transport_error(exc):
         return True, "transport"
+    # The factory stringifies transport failures before they reach us
+    # ("Error calling LLM: Connection error."), so the exception chain no
+    # longer carries the httpx type. Fall back to message markers — the same
+    # ones base._TRANSIENT_ERROR_MARKERS uses — so a connection drop during
+    # entity extraction still gets the adapter's retry budget.
+    message = str(exc).lower()
+    if any(
+        marker in message
+        for marker in (
+            "connection error",
+            "connection",
+            "timed out",
+            "timeout",
+            "read error",
+            "remote disconnected",
+            # AgnesAI gateway's transient upstream failure (observed in the
+            # wild: {"code": "do_request_failed", "type": "AgnesAI_error"}).
+            "upstream error",
+            "do request failed",
+            "do_request_failed",
+        )
+    ):
+        return True, "transport_message"
     return False, "non_retryable"
 
 

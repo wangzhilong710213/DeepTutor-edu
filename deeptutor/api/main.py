@@ -25,6 +25,50 @@ configure_logging()
 logger = logging.getLogger(__name__)
 
 
+def patch_proactor_call_connection_lost() -> bool:
+    """Silence spurious ``ConnectionResetError`` noise from the Proactor loop.
+
+    On Windows, ``asyncio.ProactorEventLoop`` logs a full traceback whenever a
+    named pipe is torn down by the peer (browsers closing WebSockets, CLI
+    clients exiting). The connection was already gone; the exception is
+    expected and only pollutes the log. Patch is idempotent and a no-op off
+    win32.
+
+    Returns:
+        True when the patch is installed (or already present), False otherwise.
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        from asyncio.proactor_events import _ProactorBasePipeTransport
+    except Exception:  # pragma: no cover - private API moved
+        logger.debug("Proactor transport unavailable; skipping connection-lost patch")
+        return False
+
+    if getattr(_ProactorBasePipeTransport, "_deeptutor_proactor_patched", False):
+        return True
+
+    original = getattr(_ProactorBasePipeTransport, "_call_connection_lost", None)
+    if original is None:  # pragma: no cover - private API changed
+        return False
+
+    def _call_connection_lost(self, exc=None):  # type: ignore[no-untyped-def]
+        try:
+            return original(self, exc)
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+            # The peer is gone; nothing to report and nothing to clean up that
+            # the transport is not already tearing down.
+            return None
+
+    _ProactorBasePipeTransport._call_connection_lost = _call_connection_lost  # type: ignore[method-assign]
+    _ProactorBasePipeTransport._deeptutor_proactor_patched = True  # type: ignore[attr-defined]
+    logger.info("Patched _ProactorBasePipeTransport._call_connection_lost")
+    return True
+
+
+patch_proactor_call_connection_lost()
+
+
 class _SuppressWsNoise(logging.Filter):
     """Suppress noisy uvicorn logs for WebSocket connection churn."""
 
@@ -297,12 +341,36 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"v1 memory migration failed: {e}")
 
+    # 教育扩展（教师域/家长域）：初始化 data/system/edu 目录树（幂等）
+    try:
+        from deeptutor.edu.storage import EduStorage
+
+        EduStorage().ensure_dirs()
+    except Exception as e:
+        logger.warning(f"Edu storage init failed: {e}")
+
+    # 教育扩展：启动家长周报定时推送调度（计划持久化于 edu.db，重启不丢）
+    try:
+        from deeptutor.api.edu.deps import get_edu_services
+
+        get_edu_services().scheduler.start()
+    except Exception as e:
+        logger.warning(f"Edu report scheduler start failed: {e}")
+
     app.state.ready = True
     yield
 
     # Execute on shutdown
     app.state.ready = False
     logger.info("Application shutdown")
+
+    # 停止教育扩展的家长周报调度线程（daemon，best-effort）
+    try:
+        from deeptutor.api.edu.deps import get_edu_services
+
+        get_edu_services().scheduler.stop()
+    except Exception as e:
+        logger.warning(f"Edu report scheduler stop failed: {e}")
 
     if module_enabled("knowledge"):
         install_progress_ports(broadcast=None, emit_task_event=None)
@@ -515,6 +583,31 @@ _router_loader = RouterLoader(
 from deeptutor.api.module_routes import mount_module_routes
 
 mount_module_routes(app, _router_loader)
+
+# ---------------------------------------------------------------------------
+# 教育扩展（教师域/家长域）：通过 FastAPI 直接挂载，不进入 module manifest。
+#
+# 为什么不建 ``deeptutor/modules/manifests/edu.json``：
+# ``tests/test_packaging_metadata.py`` 断言 ``extras["full"]`` 恰好等于
+# manifest 集合减去 core/renderer-manim/parser-*；新增 manifest 会让该测试
+# 失败。edu 是本地定制，不属于上游模块发行族。
+#
+# 为什么必须在这里挂：``mount_module_routes`` 之前 app 尚未装配完上游路由，
+# 之后挂载既可保证顺序（edu 路由放在最后，不抢占上游同前缀路由），又能复用
+# 上游 ``require_learning_surface`` 语义（``_learning_surface_for_path`` 已
+# 增加 ``/api/edu → chat`` 映射）。
+# ---------------------------------------------------------------------------
+from fastapi import Depends as _Depends  # noqa: E402
+
+from deeptutor.api.edu.router import edu_router  # noqa: E402
+from deeptutor.api.routers.auth import require_learning_surface  # noqa: E402
+
+app.include_router(
+    edu_router,
+    prefix="/api/edu",
+    tags=["edu"],
+    dependencies=[_Depends(require_learning_surface)],
+)
 
 
 @app.get("/")

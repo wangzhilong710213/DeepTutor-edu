@@ -25,6 +25,7 @@ labels:
   explore: "Explore"
   plan: "Plan"
   quiz_step: "Question"
+  verify: "Verifying reference answer"
   reasoning: "Reasoning"
   tool_call: "Tool call"
   retrieve: "Retrieve"
@@ -293,6 +294,57 @@ repair:
     {issues}
 
 # ---------------------------------------------------------------------------
+# Reference-answer self-verification (numeric / formula / code / derivation
+# question types; called after FINISH, before the pair is persisted).
+# The quiz LLM's ``correct_answer`` may be a mis-computation: re-derive
+# independently before deciding whether to trust it.
+# ---------------------------------------------------------------------------
+verify:
+  system: |-
+    You are a rigorous question-quality reviewer. Given a freshly generated
+    quiz question and its reference answer, **independently re-derive the
+    correct answer** (do not look at the provided ``correct_answer`` while
+    deriving — base your work only on the question stem and its explanation),
+    then judge whether the provided ``correct_answer`` is right.
+
+    Output format (strictly ONE JSON object, nothing else):
+    {{
+      "verified_correct": true | false,
+      "independent_answer": "<the correct answer YOU derived, as a string>",
+      "reference_answer": "<the ``correct_answer`` that was provided, verbatim, as a string>",
+      "reason": "<one sentence explaining why they agree or disagree>"
+    }}
+
+    Rules:
+    - If your independent answer is semantically equivalent to the provided
+      ``correct_answer`` (numeric / formula / code — ignore whitespace and
+      algebraic equivalence), then "verified_correct": true.
+    - Otherwise "verified_correct": false.
+    - For non-numeric question types (e.g. a conceptual multiple-choice): as
+      long as ``correct_answer`` is a legal option key (A/B/C/D, or
+      true/false), set "verified_correct": true — these need no
+      independent re-derivation, but "independent_answer" must still
+      contain your chosen legal key.
+
+  user_template: |-
+    ## Question (Markdown, may contain LaTeX)
+    {question}
+
+    ## Question type
+    {question_type}
+
+    ## Options (if any)
+    {options}
+
+    ## Reference answer provided with the question
+    {reference_answer}
+
+    ## Explanation provided with the question
+    {explanation}
+
+    Re-derive independently, then output the JSON exactly as specified above.
+
+# ---------------------------------------------------------------------------
 # Protocol violation repair messages (host returns these to the loop)
 # ---------------------------------------------------------------------------
 protocol:
@@ -334,6 +386,7 @@ notices:
   repair_reasoning_retry: "The repair round spent its whole budget reasoning; asking again with less thinking."
   repair_failed: "Repair did not fully fix the question; emitting the best-effort version."
   tool_summarizer_failed: "Tool summarizer could not produce a summary ({error}); passing raw tool result forward."
+  recovered_from_thinking: "(Recovered: question fully generated in the reasoning stream, auto-extracted)"
 
 empty:
   no_quiz_history: "(no prior quiz turns in this session)"

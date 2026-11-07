@@ -6,6 +6,12 @@ import { fetchAuthStatus } from "@/lib/auth";
 export interface LearningPolicyState {
   /** Surfaces this account may open. Everything else is hidden, not a 403. */
   allowedSurfaces: string[];
+  /**
+   * Edu/local extension: persona the backend forces on every turn for this
+   * account (e.g. "teacher" for a learner). Null means no lock, and the
+   * learner picks freely. The composer shows a read-only chip when set.
+   */
+  lockedPersona: string | null;
 }
 
 export interface AuthStatusState {
@@ -47,7 +53,17 @@ function learningPolicyFromStatus(
   const surfaces = (policy.allowed_surfaces ?? ["chat", "reading"]).filter(
     (surface) => surface.trim().length > 0,
   );
-  return { allowedSurfaces: surfaces.length ? surfaces : ["chat", "reading"] };
+  // "" is the backend's "no lock" spelling; normalise it to null so callers
+  // can test one thing instead of two.
+  const rawLocked = (policy as { locked_persona?: unknown }).locked_persona;
+  const lockedPersona =
+    typeof rawLocked === "string" && rawLocked.trim().length > 0
+      ? rawLocked.trim()
+      : null;
+  return {
+    allowedSurfaces: surfaces.length ? surfaces : ["chat", "reading"],
+    lockedPersona,
+  };
 }
 
 /**

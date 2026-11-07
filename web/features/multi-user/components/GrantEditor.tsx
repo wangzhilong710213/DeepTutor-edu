@@ -158,6 +158,53 @@ function ModeSwitch({
   );
 }
 
+/**
+ * Tri-state control for a grant's ``exec_enabled`` override.
+ *
+ * The grant field is tri-valued: ``null`` follows the deployment policy,
+ * ``false`` disables exec, ``true`` force-enables it. The upstream checkbox
+ * could only express two of the three, which silently turned "follow" into
+ * "off" the first time an admin touched it. On APPLICATION-isolation
+ * deployments "force enable" means running that user's generated code without
+ * an OS-level sandbox, hence the explicit help line rather than a checkbox.
+ */
+function ExecModePill({
+  value,
+  onChange,
+  disabled,
+}: {
+  value: "follow" | "off" | "on";
+  onChange: (next: "follow" | "off" | "on") => void;
+  disabled: boolean;
+}) {
+  const base =
+    "rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45";
+  const states: Array<{ key: "follow" | "off" | "on"; label: string }> = [
+    { key: "follow", label: "Follow policy" },
+    { key: "off", label: "Disable" },
+    { key: "on", label: "Force enable" },
+  ];
+  return (
+    <div className="inline-flex gap-1 rounded-lg bg-[var(--muted)]/50 p-0.5">
+      {states.map((state) => (
+        <button
+          key={state.key}
+          type="button"
+          disabled={disabled}
+          onClick={() => onChange(state.key)}
+          className={`${base} ${
+            value === state.key
+              ? "bg-[var(--card)] text-[var(--foreground)] shadow-sm"
+              : "text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
+          }`}
+        >
+          {state.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export function GrantEditor({
   userId,
   lockLearningPolicy = false,
@@ -807,19 +854,27 @@ export function GrantEditor({
             <section className="min-w-0">
               <SectionTitle>{t("Code execution")}</SectionTitle>
               <div className="space-y-1.5 text-xs">
-                <CheckRow
-                  label={t("Allow code execution")}
-                  description={t("Follows the deployment sandbox policy. Uncheck to disable exec for this user.")}
-                  checked={grant.exec_enabled !== false}
-                  disabled={controlsDisabled}
-                  onToggle={() =>
+                <ExecModePill
+                  value={
+                    grant.exec_enabled === true
+                      ? "on"
+                      : grant.exec_enabled === false
+                        ? "off"
+                        : "follow"
+                  }
+                  onChange={(mode) =>
                     setGrant((current) => ({
                       ...current,
-                      exec_enabled:
-                        current.exec_enabled === false ? null : false,
+                      exec_enabled: mode === "on" ? true : mode === "off" ? false : null,
                     }))
                   }
+                  disabled={controlsDisabled}
                 />
+                <p className="px-1 text-[11px] leading-relaxed text-[var(--muted-foreground)]">
+                  {t(
+                    "Controls the per-user override for the code-execution tools. \"Follow policy\" defers to the deployment sandbox policy. \"Force enable\" is an opt-in override that, on local (APPLICATION-isolation) deployments, runs this user's generated code without OS-level sandboxing. Use only when you intend to grant that capability.",
+                  )}
+                </p>
               </div>
             </section>
           </div>

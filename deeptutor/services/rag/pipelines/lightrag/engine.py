@@ -226,6 +226,11 @@ def build_rag(
     """Construct one exact-version, version-isolated LightRAG instance."""
     _require_exact_version()
     _register_parser()
+    # Per-item tolerance patches (fail-fast → skip failed multimodal items).
+    # Idempotent and validated against the pinned SDK version.
+    from .compat import apply_patches
+
+    apply_patches()
     from lightrag.llm_roles import RoleLLMConfig
 
     llm_adapter_kwargs: dict[str, Any] = {}
@@ -285,6 +290,13 @@ def build_rag(
         "embedding_func": build_embedding_func(**embedding_adapter_kwargs),
         "auto_manage_storages_states": False,
         "vlm_process_enable": bool(enable_vlm),
+        # The SDK default (30s) is too tight for the final vector flush of a
+        # document with hundreds of entities/relations: a single batch of
+        # ~2000 embeddings can queue behind other work and trip the per-task
+        # watchdog ("Worker execution timeout after 60s" → IndexFlushError →
+        # whole batch aborted). 300s matches the LLM worker budget and keeps
+        # the final flush resilient without masking real hangs.
+        "default_embedding_timeout": 300,
         **indexing_kwargs_from_settings(),
         **constructor_kwargs_from_settings(),
         "role_llm_configs": role_configs,

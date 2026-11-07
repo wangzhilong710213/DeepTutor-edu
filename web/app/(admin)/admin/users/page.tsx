@@ -12,10 +12,13 @@ import {
   setUserRole,
   createUser,
   importUsers,
+  setUserEduRole,
   type UserRecord,
   type AccountPreset,
+  type EduRole,
   type UserImportResult,
 } from "@/lib/admin-api";
+import { EduRoleEditor } from "@/features/multi-user/components/EduRoleEditor";
 import { GrantEditor } from "@/features/multi-user/components/GrantEditor";
 import { BookPermissionEditor } from "@/features/multi-user/components/BookPermissionEditor";
 import { LearnerProfileEditor } from "@/features/multi-user/components/LearnerProfileEditor";
@@ -77,6 +80,9 @@ export default function AdminUsersPage() {
   const [createUsername, setCreateUsername] = useState("");
   const [createPassword, setCreatePassword] = useState("");
   const [createPreset, setCreatePreset] = useState<AccountPreset>("standard");
+  // Edu extension: separate axis from the account preset — this one binds the
+  // edu.db Teacher/Parent profile that gates the teacher console.
+  const [createEduRole, setCreateEduRole] = useState<EduRole>("");
   const [createSubmitting, setCreateSubmitting] = useState(false);
   const [createError, setCreateError] = useState("");
   const [importFile, setImportFile] = useState<File | null>(null);
@@ -116,6 +122,7 @@ export default function AdminUsersPage() {
     setCreateUsername("");
     setCreatePassword("");
     setCreatePreset("standard");
+    setCreateEduRole("");
     setCreateError("");
     setShowCreateDialog(true);
   }
@@ -153,7 +160,7 @@ export default function AdminUsersPage() {
     }
     setCreateSubmitting(true);
     try {
-      await createUser(username, createPassword, createPreset);
+      await createUser(username, createPassword, createPreset, createEduRole);
       setShowCreateDialog(false);
       await load();
     } catch (e) {
@@ -667,6 +674,7 @@ export default function AdminUsersPage() {
                       {canManageAssignments && expandedUserId === user.id && (
                         <tr>
                           <td colSpan={5} className="p-0">
+                            <EduRoleEditor key={`edu-${user.id}`} user={user} onUpdated={load} />
                             <GrantEditor
                               key={user.id}
                               userId={user.id}
@@ -889,6 +897,45 @@ export default function AdminUsersPage() {
                     : t(
                         "Create an ordinary account with the default workspace behavior.",
                       )}
+              </p>
+            </fieldset>
+
+            <fieldset className="mb-4">
+              <legend className="mb-1.5 block text-xs text-[var(--muted-foreground)]">
+                {t("Edu role")}
+              </legend>
+              <div
+                className="grid grid-cols-3 gap-1 rounded-lg bg-[var(--muted)]/50 p-1"
+                role="group"
+                aria-label={t("Edu role")}
+              >
+                {(["" , "teacher", "parent"] as const).map((eduRole) => (
+                  <button
+                    key={eduRole || "none"}
+                    type="button"
+                    disabled={createSubmitting}
+                    aria-pressed={createEduRole === eduRole}
+                    onClick={() => setCreateEduRole(eduRole)}
+                    className={`rounded-md px-2 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                      createEduRole === eduRole
+                        ? "bg-[var(--card)] text-[var(--foreground)] shadow-sm"
+                        : "text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
+                    }`}
+                  >
+                    {eduRole === "teacher"
+                      ? t("Teacher")
+                      : eduRole === "parent"
+                        ? t("Parent")
+                        : t("None")}
+                  </button>
+                ))}
+              </div>
+              <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--muted-foreground)]">
+                {createEduRole === "teacher"
+                  ? t("Grants access to the teacher console: classes, analytics, parent reports.")
+                  : createEduRole === "parent"
+                    ? t("Binds a parent profile so weekly reports can be delivered to this account.")
+                    : t("No education-domain role. This is separate from the account preset above.")}
               </p>
             </fieldset>
 
