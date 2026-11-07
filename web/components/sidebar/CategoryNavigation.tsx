@@ -6,7 +6,7 @@ import { useId, useState, startTransition, type ReactNode } from 'react'
 import dynamic from 'next/dynamic'
 import { usePathname, useRouter } from 'next/navigation'
 import { m, useReducedMotion } from 'framer-motion'
-import { MessageCircle, Search, Columns3, PenLine } from 'lucide-react'
+import { MessageCircle, Search, Columns3, GraduationCap, PenLine } from 'lucide-react'
 import {
   HomeShelfIcon,
   LearningShelfIcon,
@@ -17,8 +17,9 @@ import {
 import { useTranslation } from 'react-i18next'
 import Tooltip from '@/shared/ui/Tooltip'
 import { categoryForPath, type NavigationCategory } from '@/lib/navigation'
-import { navVisibleUnderPolicy } from './nav-entries'
+import { navEntryVisible, navVisibleUnderPolicy } from './nav-entries'
 import { useAuthStatus } from '@/hooks/useAuthStatus'
+import { useTeacherStatus } from '@/hooks/useTeacherStatus'
 import { navigateTask } from '@/lib/workspace-scope'
 import { NavigationRow, OverviewRow, Section } from './NavigationPrimitives'
 import { SHORTCUTS } from '@/lib/shortcuts'
@@ -60,6 +61,7 @@ export const CATEGORIES = [
 export function useCategoryNavigation() {
   const pathname = usePathname()
   const { learningPolicy } = useAuthStatus()
+  const { isTeacher } = useTeacherStatus()
   const categories = CATEGORIES.filter(item =>
     navVisibleUnderPolicy(item.href, learningPolicy?.allowedSurfaces ?? null)
   )
@@ -81,6 +83,7 @@ export function useCategoryNavigation() {
       })
     },
     allowedSurfaces: learningPolicy?.allowedSurfaces ?? null,
+    isTeacher,
   }
 }
 type Navigation = ReturnType<typeof useCategoryNavigation>
@@ -238,8 +241,10 @@ export function CategoryBody({
               { href: '/calendar', label: 'Calendar', icon: CalendarDays },
               { href: '/kanban', label: 'Task Board', icon: Columns3 },
               { href: '/co-writer', label: 'Co-Writer', icon: PenLine },
+              // Edu extension: the teacher console, shown only to teachers.
+              { href: '/edu', label: 'Teacher Console', icon: GraduationCap },
             ]
-              .filter(item => navVisibleUnderPolicy(item.href, nav.allowedSurfaces))
+              .filter(item => navEntryVisible(item.href, nav.allowedSurfaces, nav.isTeacher))
               .map(item => (
                 <NavigationRow
                   key={item.href}

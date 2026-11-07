@@ -1,5 +1,5 @@
 import { CalendarDays } from 'lucide-react'
-import { Columns3, LayoutGrid, MessageCircle, PenLine, Plus, type LucideIcon } from 'lucide-react'
+import { Columns3, LayoutGrid, MessageCircle, PenLine, Plus, School, type LucideIcon } from 'lucide-react'
 import {
   HomeShelfIcon,
   LearningShelfIcon,
@@ -15,7 +15,7 @@ import {
 } from '@/components/space/dashboard-groups'
 import { LEARNING_SURFACES } from '@/components/learning/surfaces'
 import { categoryForPath } from '@/lib/navigation'
-import { navVisibleUnderPolicy } from './nav-entries'
+import { navEntryVisible, navVisibleUnderPolicy } from './nav-entries'
 
 export interface PageEntry {
   href: string
@@ -47,11 +47,14 @@ export function pageSections({
   zh,
   allowedSurfaces,
   isAvailable,
+  isTeacher = true,
 }: {
   t: (key: string) => string
   zh: boolean
   allowedSurfaces: readonly string[] | null
   isAvailable: ((name: string) => boolean) | null
+  /** Edu extension: hide the teacher console crumb from non-teachers. */
+  isTeacher?: boolean
 }): PageSection[] {
   const surfaceAllowed = (kind: string) =>
     !allowedSurfaces || allowedSurfaces.includes(kind === 'mastery' || kind === 'practice' ? 'chat' : kind)
@@ -69,7 +72,8 @@ export function pageSections({
         { href: '/calendar', label: t('Calendar'), icon: CalendarDays, account: true },
         { href: '/kanban', label: t('Task Board'), icon: Columns3 },
         { href: '/co-writer', label: t('Co-Writer'), icon: PenLine },
-      ].filter(page => navVisibleUnderPolicy(page.href, allowedSurfaces)),
+        { href: '/edu', label: t('Teacher Console'), icon: School, account: true },
+      ].filter(page => navEntryVisible(page.href, allowedSurfaces, isTeacher)),
     },
     {
       id: 'learning',

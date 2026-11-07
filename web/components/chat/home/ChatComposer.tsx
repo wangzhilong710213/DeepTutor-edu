@@ -270,6 +270,7 @@ export default memo(function ChatComposer({
   personaSelection,
   onPersonaSelectionChange,
   personaSelectorOpen,
+  personaLocked = false,
   onPersonaSelectorOpenChange,
   replyLanguageOverride,
   replyLanguageOptions,
@@ -415,6 +416,11 @@ export default memo(function ChatComposer({
   personaSelection?: string;
   onPersonaSelectionChange?: (persona: string) => void;
   personaSelectorOpen?: boolean;
+  /**
+   * Learning accounts: the backend forces this persona every turn, so the
+   * composer renders it as a read-only chip instead of a picker.
+   */
+  personaLocked?: boolean;
   onPersonaSelectorOpenChange?: (open: boolean) => void;
   /** Main chat's session-level reply language, selected via /language. */
   replyLanguageOverride?: string | null;
@@ -1123,7 +1129,11 @@ export default memo(function ChatComposer({
     onPersonaSelectionChange || onAnswerByChange
       ? {
           persona: onPersonaSelectionChange
-            ? { value: personaSelection ?? "", onChange: onPersonaSelectionChange }
+            ? {
+                value: personaSelection ?? "",
+                onChange: onPersonaSelectionChange,
+                locked: personaLocked,
+              }
             : undefined,
           answerers: onAnswerByChange
             ? {

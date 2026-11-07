@@ -5,7 +5,7 @@ import { CalendarDays } from 'lucide-react'
 import { createPortal } from 'react-dom'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useRouter } from 'next/navigation'
-import { Columns3, CornerDownLeft, MessageCircle, PenLine, Search, Settings, Users, type LucideIcon } from 'lucide-react'
+import { Columns3, CornerDownLeft, GraduationCap, MessageCircle, PenLine, Search, Settings, Users, type LucideIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import PartnerAvatar from '@/components/partners/PartnerAvatar'
 import { DASHBOARD_GROUPS, PERSONALIZATION_GROUPS, visibleGroups } from '@/components/space/dashboard-groups'
@@ -17,7 +17,8 @@ import { navigateTask } from '@/lib/workspace-scope'
 import type { SessionSummary } from '@/lib/session-api'
 import { isNoteSession } from '@/lib/mastery-session'
 import { learningSurface } from '@/components/learning/surfaces'
-import { navVisibleUnderPolicy } from './nav-entries'
+import { navEntryVisible, navVisibleUnderPolicy } from './nav-entries'
+import { useTeacherStatus } from '@/hooks/useTeacherStatus'
 
 interface PaletteItem {
   id: string
@@ -60,6 +61,7 @@ export function CommandPalette({
   const router = useRouter()
   const zh = i18n.language.startsWith('zh')
   const available = useCapabilityFilter()
+  const { isTeacher } = useTeacherStatus()
   const { sources } = useLearningIndex(open)
   const { data: partnerData } = usePartnerNavigation(open)
   const [query, setQuery] = useState('')
@@ -86,8 +88,10 @@ export function CommandPalette({
         { href: '/calendar', label: 'Calendar', icon: CalendarDays },
               { href: '/kanban', label: 'Task Board', icon: Columns3 },
         { href: '/co-writer', label: 'Co-Writer', icon: PenLine },
+        // Edu extension: the teacher console, shown only to teachers.
+        { href: '/edu', label: 'Teacher Console', icon: GraduationCap },
       ]
-        .filter(item => navVisibleUnderPolicy(item.href, allowedSurfaces))
+        .filter(item => navEntryVisible(item.href, allowedSurfaces, isTeacher))
         .map(item => ({ id: item.href, label: t(item.label), icon: glyph(item.icon), run: go(item.href) })),
       ...[
         { groups: DASHBOARD_GROUPS, detail: t('navigation.resources') },
@@ -95,7 +99,7 @@ export function CommandPalette({
       ].flatMap(({ groups, detail }) =>
         visibleGroups(groups, available).flatMap(group =>
           group.items
-            .filter(row => row.href !== '/agents' || navVisibleUnderPolicy(row.href, allowedSurfaces))
+            .filter(row => row.href !== '/agents' || navEntryVisible(row.href, allowedSurfaces, isTeacher))
             .map(row => ({
               id: `resource:${row.key}`,
               label: zh ? row.title.zh : row.title.en,
@@ -153,7 +157,7 @@ export function CommandPalette({
       { title: t('navigation.learning'), items: pick(learning, q ? 6 : 0) },
       { title: t('navigation.partners'), items: pick(partners, q ? 6 : 0) },
     ].filter(group => group.items.length > 0)
-  }, [query, categories, allowedSurfaces, available, zh, sessions, sources, partnerData, onSelectSession, onNewChat, router.push, t])
+  }, [query, categories, allowedSurfaces, available, zh, sessions, sources, partnerData, onSelectSession, onNewChat, router.push, t, isTeacher])
 
   const flat = groups.flatMap(group => group.items)
   const current = Math.min(activeIndex, Math.max(0, flat.length - 1))

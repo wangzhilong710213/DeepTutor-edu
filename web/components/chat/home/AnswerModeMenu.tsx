@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useState, type ReactNode } from "react";
-import { ArrowUpRight, Bot, MessageCircle, Minus, Plus, UserRound, Users } from "lucide-react";
+import { ArrowUpRight, Bot, MessageCircle, Minus, Plus, UserRound, Users, Lock } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { agentGlyph, agentKindLabel } from "@/components/agents/agent-icons";
 import PartnerAvatar from "@/components/partners/PartnerAvatar";
@@ -47,8 +47,13 @@ export interface Answerers {
 }
 
 export interface AnswerModeProps {
-  /** DeepTutor's own register for this conversation; "" is its usual voice. */
-  persona?: { value: string; onChange: (persona: string) => void };
+  /**
+   * DeepTutor's own register for this conversation; "" is its usual voice.
+   * ``locked`` marks a persona the backend forces on every turn (learning
+   * accounts): the menu then shows a read-only chip instead of offering a
+   * choice that can never take effect.
+   */
+  persona?: { value: string; onChange: (persona: string) => void; locked?: boolean };
   answerers?: Answerers;
   /** Controlled open state, so `/persona` can open this list. */
   open?: boolean;
@@ -116,6 +121,21 @@ export default function AnswerModeMenu({
   } else if (kind === "subagent") {
     icon = <AgentFace kind={agent?.kind} size={14} />;
     value = id;
+  }
+  if (persona?.locked && persona.value) {
+    // Locked by the learning policy: a read-only status chip, not a picker.
+    // Rendering our own span (rather than a disabled TrayMenu) keeps the
+    // shared menu component free of a `disabled` prop only this caller needs.
+    return (
+      <span
+        className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--muted)]/60 px-2.5 py-1 text-xs text-[var(--muted-foreground)]"
+        title={t("Your account is locked to this persona.")}
+      >
+        {icon}
+        <span className="max-w-[9rem] truncate">{value}</span>
+        <Lock size={11} strokeWidth={1.8} aria-hidden="true" />
+      </span>
+    );
   }
   return (
     <TrayMenu

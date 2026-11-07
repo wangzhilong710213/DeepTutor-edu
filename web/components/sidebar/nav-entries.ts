@@ -8,6 +8,7 @@ import {
   LayoutGrid,
   ListTodo,
   PenLine,
+  School,
   Settings,
   type LucideIcon,
 } from 'lucide-react'
@@ -27,6 +28,13 @@ export interface NavEntry {
    * entry is hidden whenever a learning policy is in effect (#1222).
    */
   surfaces?: readonly string[]
+  /**
+   * Edu extension: only accounts holding a teacher profile (or an admin) see
+   * this entry. The flag is a *display* gate — the backend still enforces
+   * ``require_teacher`` on every ``/api/edu`` route, so a student who types
+   * the URL directly is refused there.
+   */
+  teacherOnly?: boolean
 }
 
 /**
@@ -87,6 +95,15 @@ export const PRIMARY_NAV: NavEntry[] = [
     tooltipKey: 'Agents tooltip',
     defaultCollapsed: true,
   },
+  {
+    // Edu extension: teacher console. Visible to teachers and admins only;
+    // a learner's learning policy also hides it (no ``surfaces`` listed).
+    href: '/edu',
+    label: 'Teacher Console',
+    icon: School,
+    tooltipKey: 'Teacher Console tooltip',
+    teacherOnly: true,
+  },
 ]
 
 export const SECONDARY_NAV: NavEntry[] = [{ href: '/settings', label: 'Settings', icon: Settings }]
@@ -119,4 +136,28 @@ export function navVisibleUnderPolicy(
   const surfaces = NAV_BY_HREF.get(href)?.surfaces
   if (!surfaces?.length) return false
   return surfaces.some(surface => allowedSurfaces.includes(surface))
+}
+
+/**
+ * Edu extension: the teacher-console gate.
+ *
+ * ``isTeacher`` comes from ``useTeacherStatus`` (true for admins, and for any
+ * account holding an edu.db TeacherProfile). Every other entry passes through
+ * untouched, so this composes with — rather than replaces — the learning
+ * policy check above. Call it *after* ``navVisibleUnderPolicy`` so the two
+ * gates are independent: a teacher-with-policy still sees only their
+ * allowed surfaces, and a learner never sees the console.
+ */
+export function navVisibleUnderTeacher(href: string, isTeacher: boolean): boolean {
+  if (isTeacher) return true
+  return NAV_BY_HREF.get(href)?.teacherOnly !== true
+}
+
+/** Both gates in one call — the ordering every render site should use. */
+export function navEntryVisible(
+  href: string,
+  allowedSurfaces: readonly string[] | null,
+  isTeacher: boolean,
+): boolean {
+  return navVisibleUnderPolicy(href, allowedSurfaces) && navVisibleUnderTeacher(href, isTeacher)
 }

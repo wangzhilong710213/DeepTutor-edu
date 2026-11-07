@@ -1,5 +1,7 @@
 "use client";
 
+import { useIsDarkTheme } from "@/hooks/useIsDarkTheme";
+
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Loader2, RotateCw, TriangleAlert, X } from "lucide-react";
@@ -33,6 +35,7 @@ export default function SessionLoadingView({
   failed = false,
   onRetry,
 }: SessionLoadingViewProps) {
+  const isDark = useIsDarkTheme();
   const { t } = useTranslation();
   const [showHint, setShowHint] = useState(false);
 
@@ -59,7 +62,7 @@ export default function SessionLoadingView({
       {/* Logo + spinner (or the failure mark) */}
       <div className="flex items-center gap-3">
         <img
-          src="/brand/black-logo.png"
+          src={isDark ? "/brand/light-logo.png" : "/brand/black-logo.png"}
           alt="DeepTutor"
           width={32}
           height={32}

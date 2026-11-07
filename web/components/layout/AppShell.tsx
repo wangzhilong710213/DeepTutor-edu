@@ -121,14 +121,14 @@ export default function AppShell({ sidebar, pageBar, children, homeHref = "/" }:
                 alt="DeepTutor"
                 width={20}
                 height={20}
-                className="h-5 w-5"
+                className="h-5 w-5 dark:drop-shadow-[0_1px_3px_rgba(0,0,0,0.5)]"
               />
               <Image
                 src="/brand/color-word.png"
                 alt="DeepTutor"
                 width={1200}
                 height={310}
-                className="h-[18px] w-auto"
+                className="h-[18px] w-auto dark:drop-shadow-[0_1px_3px_rgba(0,0,0,0.5)]"
               />
             </Link>
           </div>

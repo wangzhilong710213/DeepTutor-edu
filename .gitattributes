@@ -16,3 +16,9 @@ docker-compose.*.yml text eol=lf
 *.toml text eol=lf
 *.cfg text eol=lf
 *.ini text eol=lf
+
+# Binary fixtures must never be newline-converted: the MinerU golden test
+# asserts sha256 over the raw bytes, and core.autocrlf=true on Windows would
+# otherwise rewrite every LF in the captured PDF/JSON.
+tests/fixtures/** -text
+*.pdf -text

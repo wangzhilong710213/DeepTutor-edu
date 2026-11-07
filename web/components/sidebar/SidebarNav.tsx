@@ -41,12 +41,15 @@ import { useCapabilityAccess } from "@/components/access/CapabilityAccessContext
 import {
   NAV_BY_HREF,
   DEFAULT_COLLAPSED_NAV,
+  PRIMARY_NAV,
   PRIMARY_NAV_HREFS,
   isNavActive,
+  navEntryVisible,
   navVisibleUnderPolicy,
 } from "@/components/sidebar/nav-entries";
 import { useModules, moduleRouteAvailable } from "@/hooks/useModules";
 import { useAuthStatus } from "@/hooks/useAuthStatus";
+import { useTeacherStatus } from "@/hooks/useTeacherStatus";
 import { Tooltip } from "@/shared/ui/Tooltip";
 import { useDragSort, type DragSort } from "@/hooks/useDragSort";
 import { placeMenu, type FloatingMenuPosition } from "@/lib/floating-menu";
@@ -60,6 +63,10 @@ import {
 } from "@/lib/sidebar-layout";
 
 const MODULE_NAV_HREFS = PRIMARY_NAV_HREFS.filter((href) => href !== "/chat");
+/** Hrefs that belong to a feature module and must pass readiness checks. */
+const MODULE_OWNED_HREFS = new Set(
+  PRIMARY_NAV.filter((entry) => !entry.teacherOnly).map((entry) => entry.href),
+);
 
 const MORE_EXPANDED_KEY = "deeptutor.sidebar.moreExpanded";
 /** One curve and one duration for every part of the "More" disclosure, so the
@@ -114,13 +121,19 @@ export function SidebarNav({
 
   const { learningPolicy } = useAuthStatus();
   const { modules } = useModules();
+  const { isTeacher } = useTeacherStatus();
   const moduleHrefs = useMemo(
     () =>
-      MODULE_NAV_HREFS.filter((href) =>
-        modules !== null && moduleRouteAvailable(href, modules) &&
-        navVisibleUnderPolicy(href, learningPolicy?.allowedSurfaces ?? null),
-      ),
-    [learningPolicy, modules],
+      MODULE_NAV_HREFS.filter((href) => {
+        if (!navEntryVisible(href, learningPolicy?.allowedSurfaces ?? null, isTeacher)) {
+          return false;
+        }
+        // Entries with no module manifest (the edu teacher console) are not
+        // module-gated; only module-owned hrefs need the readiness check.
+        if (!MODULE_OWNED_HREFS.has(href)) return true;
+        return modules !== null && moduleRouteAvailable(href, modules);
+      }),
+    [learningPolicy, modules, isTeacher],
   );
   const resolved = useMemo(
     () => resolveNavLayout(moduleHrefs, layout, DEFAULT_COLLAPSED_NAV),

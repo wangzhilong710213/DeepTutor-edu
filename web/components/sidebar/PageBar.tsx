@@ -8,16 +8,19 @@ import { useCapabilityFilter } from '@/features/capabilities/useCapabilityCatalo
 import { usePageSlotRef } from '@/components/layout/PageChrome'
 import { FeatureCrumb } from '@/components/layout/LocationCrumbs'
 import { locatePage, pageSections } from './page-sections'
+import { useTeacherStatus } from '@/hooks/useTeacherStatus'
 
 function useShelves() {
   const { t, i18n } = useTranslation()
   const { learningPolicy } = useAuthStatus()
+  const { isTeacher } = useTeacherStatus()
   const isAvailable = useCapabilityFilter()
   return pageSections({
     t,
     zh: (i18n?.language ?? '').startsWith('zh'),
     allowedSurfaces: learningPolicy?.allowedSurfaces ?? null,
     isAvailable,
+    isTeacher,
   })
 }
 

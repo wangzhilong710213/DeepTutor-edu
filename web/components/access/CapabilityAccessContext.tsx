@@ -60,7 +60,20 @@ export function CapabilityAccessProvider({
       // The settings payload only exposes the catalog to admins, so its
       // presence is our admin signal — admins are never gated.
       const res = await apiFetch(apiUrl("/api/settings"));
-      if (!res.ok) return;
+      if (!res.ok) {
+        if (res.status === 403) {
+          // 学习受限账号（learner）：无 catalog，/api/settings/llm-options
+          // 同样 403 —— 模型 grant 语义不适用于该账号，其可用 surface
+          // （chat/reading）自带模型能力，故 hasLlm=true 且绝不调用
+          // listLLMOptions。受限入口由导航层（learning-nav）摘除。
+          setIsAdmin(false);
+          setHasLlm(true);
+        }
+        // 401 由 apiFetch 全局重定向兜住（promise 不 resolve 到此处）；
+        // 其余 4xx/5xx：保留最近已知状态，后端仍逐请求强制。
+        setLoading(false);
+        return;
+      }
       const payload = (await res.json()) as { catalog?: unknown };
       if (payload.catalog) {
         setIsAdmin(true);
