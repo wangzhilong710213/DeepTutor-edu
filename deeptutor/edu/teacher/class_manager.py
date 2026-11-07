@@ -451,10 +451,19 @@ class ClassManager:
         ``owner_uid`` (they resolved to the wrong workspace). Runs once per
         process after the edu service group is built. Returns the number of
         grants written. Also backfills extra class KB grants.
+
+        Per-student failures are tolerated: a stale enrollment whose account
+        no longer exists (``save_grant`` raises ``ValueError`` for an unknown
+        uid) must not abort the backfill for every other student. Skipped
+        enrollments are logged once per pass so the residue stays visible.
         """
+        import logging
+
         from deeptutor.multi_user import grants as grants_module
 
+        logger = logging.getLogger(__name__)
         written = 0
+        skipped: list[str] = []
         for class_id in self.edu_db.list_class_ids():
             record = self.edu_db.get_class(class_id)
             if record is None or record.status != "active" or not record.kb_id:
@@ -462,19 +471,31 @@ class ClassManager:
             student_uids = list(self.edu_db.get_students(record.class_id))
             # Main class KB
             for uid in student_uids:
-                before = grants_module.load_grant(uid)
-                self._grant_class_kb(record.class_id, uid)
-                after = grants_module.load_grant(uid)
-                if before != after:
-                    written += 1
-            # Extra class KBs
-            for kb_id in record.extra_kb_ids:
-                for uid in student_uids:
+                try:
                     before = grants_module.load_grant(uid)
-                    self._grant_kb_to_students(kb_id, record.teacher_uid, [uid])
+                    self._grant_class_kb(record.class_id, uid)
                     after = grants_module.load_grant(uid)
                     if before != after:
                         written += 1
+                except Exception as exc:  # noqa: BLE001 - one stale row must not stop the pass
+                    skipped.append(f"{uid}@{record.class_id}: {exc}")
+            # Extra class KBs
+            for kb_id in record.extra_kb_ids:
+                for uid in student_uids:
+                    try:
+                        before = grants_module.load_grant(uid)
+                        self._grant_kb_to_students(kb_id, record.teacher_uid, [uid])
+                        after = grants_module.load_grant(uid)
+                        if before != after:
+                            written += 1
+                    except Exception as exc:  # noqa: BLE001 - same tolerance as above
+                        skipped.append(f"{uid}@{record.class_id}/{kb_id}: {exc}")
+        if skipped:
+            logger.warning(
+                "Class-KB grant reconcile skipped %d enrollment(s): %s",
+                len(skipped),
+                "; ".join(skipped[:5]) + (" …" if len(skipped) > 5 else ""),
+            )
         return written
 
     # ── Mastery Path 绑定 ──────────────────────────────────────────────────
