@@ -17,8 +17,18 @@ import { PracticeInsights } from "./PracticeInsights";
 /** Shared collections and imports; both surfaces can start a manual practice session. */
 export function PracticePage({ mode = "practice" }: { mode?: "practice" | "library" }) {
   const search = useSearchParams();
-  if (mode === "practice" && !search.has("question")) return <ReviewHome />;
-  return <PracticeCollectionPage mode={mode} initialImport={search.get("create") === "1"} />;
+  const question = search.get("question");
+  if (mode === "practice" && !question) return <ReviewHome />;
+  // Every learning record links to its own question, and one content route may
+  // stay mounted across such links (query changes do not remount a page). The
+  // key makes a different record a fresh session instead of the first one.
+  return (
+    <PracticeCollectionPage
+      key={question ?? ""}
+      mode={mode}
+      initialImport={search.get("create") === "1"}
+    />
+  );
 }
 
 function PracticeCollectionPage({ mode, initialImport }: { mode: "practice" | "library"; initialImport: boolean }) {
@@ -72,6 +82,13 @@ function PracticeCollectionPage({ mode, initialImport }: { mode: "practice" | "l
     setSession(null);
     setRevision(value => value + 1);
     void refresh();
+    // The record's question is what opened this session; leaving it in the URL
+    // would keep the collection under a link that claims a session is open.
+    if (search.has("question")) {
+      const next = new URLSearchParams(search.toString());
+      next.delete("question");
+      router.replace(pageRoute(next), { scroll: false });
+    }
   }
   async function startReview() {
     if (pending.current) return;

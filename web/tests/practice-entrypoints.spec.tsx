@@ -6,9 +6,10 @@ import { initI18n } from "@/i18n/init";
 import * as api from "@/lib/practice-api";
 
 const replace = vi.fn();
+let params = new URLSearchParams("workspace=work-a&view=mistakes");
 vi.mock("next/navigation", () => ({
   usePathname: () => "/learning/practice",
-  useSearchParams: () => new URLSearchParams("workspace=work-a&view=mistakes"),
+  useSearchParams: () => params,
   useRouter: () => ({ replace }),
 }));
 vi.mock("@/components/space/question-bank", () => ({
@@ -34,6 +35,7 @@ vi.mock("@/lib/practice-api", async original => ({
 initI18n("en");
 beforeEach(() => {
   vi.clearAllMocks();
+  params = new URLSearchParams("workspace=work-a&view=mistakes");
   vi.stubGlobal(
     "ResizeObserver",
     class {
@@ -118,4 +120,50 @@ it("starts manual practice from the collection and returns to the same mistakes 
   expect(screen.getByRole("tab", { name: "Mistakes42" })).toHaveAttribute("aria-selected", "true");
   expect(replace).not.toHaveBeenCalled();
   expect(api.getPracticeSummary).toHaveBeenLastCalledWith();
+});
+
+function question(id: number): api.PracticeQuestion {
+  return {
+    entry: {
+      id, session_id: "lesson", session_title: "Lesson", turn_id: "", question_id: `q${id}`,
+      question: `Question number ${id}`, question_type: "short_answer", options: {},
+      correct_answer: "", explanation: "", difficulty: "", user_answer: "",
+      source: "deep_question", material_id: "", material_title: "", section_id: "", section_title: "",
+      score_trend: "new", is_correct: false, resolved: false, bookmarked: false, followup_session_id: "",
+      created_at: 1, updated_at: 1,
+    },
+    state: { version: 1, review_count: 0, is_mistake: false, due_at: null },
+  };
+}
+
+it("opens the question a learning record links to and closes back onto the collection", async () => {
+  params = new URLSearchParams("question=42");
+  vi.mocked(api.getPracticeQuestion).mockResolvedValue(question(42));
+  const view = render(<PracticeRoutePage />);
+  expect(await screen.findByText("Question number 42")).toBeVisible();
+  expect(api.getPracticeQuestion).toHaveBeenCalledWith(42, undefined);
+
+  fireEvent.click(screen.getByRole("button", { name: "Back to practice" }));
+  expect(await screen.findByRole("tab", { name: "Question Bank67" })).toBeVisible();
+  expect(replace).toHaveBeenLastCalledWith("/learning/practice", { scroll: false });
+
+  // The collection stays reachable: no question is named any more.
+  params = new URLSearchParams();
+  view.rerender(<PracticeRoutePage />);
+  expect(api.getPracticeQuestion).toHaveBeenCalledTimes(1);
+  expect(await screen.findByRole("button", { name: "Start today's review" })).toBeVisible();
+});
+
+it("replaces the open question when another learning record is clicked in the same tab", async () => {
+  params = new URLSearchParams("question=42");
+  vi.mocked(api.getPracticeQuestion).mockImplementation(async id => question(id));
+  const view = render(<PracticeRoutePage />);
+  expect(await screen.findByText("Question number 42")).toBeVisible();
+
+  // Query-only navigation keeps the route mounted; the other record must win.
+  params = new URLSearchParams("question=43");
+  view.rerender(<PracticeRoutePage />);
+  expect(await screen.findByText("Question number 43")).toBeVisible();
+  expect(screen.queryByText("Question number 42")).toBeNull();
+  expect(api.getPracticeQuestion).toHaveBeenLastCalledWith(43, undefined);
 });
