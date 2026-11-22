@@ -50,6 +50,7 @@ import {
   lookupNotebookEntry,
   updateNotebookEntry,
   upsertNotebookEntry,
+  type AssessmentResult,
   type NotebookCategory,
 } from "@/lib/notebook-api";
 import { recordQuizResults } from "@/lib/session-api";
@@ -121,12 +122,18 @@ type JudgmentState = {
   text: string;
   isStreaming: boolean;
   error: string | null;
+  /** Structured verdict from the judge's fenced-JSON block, once it lands. */
+  verdict?: "correct" | "incorrect" | "partial" | null;
+  /** 0..1 certainty the judge attached to ``verdict``. */
+  confidence?: number | null;
 };
 
 const EMPTY_JUDGMENT: JudgmentState = {
   text: "",
   isStreaming: false,
   error: null,
+  verdict: null,
+  confidence: null,
 };
 
 type AnswerView = "reference" | "judgment";
@@ -188,6 +195,24 @@ function isAnswerCorrect(question: QuizQuestion, answer: AnswerState): boolean {
   return userAnswer.toLowerCase() === correct.toLowerCase();
 }
 
+/**
+ * Strip the judge's reasoning channel and the machine-readable verdict
+ * block from the prose before rendering it.
+ *
+ * Some providers put the whole answer in ``<think>…</think>``; others
+ * stream the fenced ```json block after the prose. Neither belongs in the
+ * learner-facing bubble — the verdict is rendered as a chip instead.
+ */
+function cleanJudgeProse(raw: string): string {
+  const closeTag = "</" + "think>";
+  const openTag = "<" + "think>";
+  const endIdx = raw.lastIndexOf(closeTag);
+  let cleaned = endIdx !== -1 ? raw.slice(endIdx + closeTag.length) : raw;
+  cleaned = cleaned.replace(/```json\s*([\s\S]*?)```/g, "");
+  cleaned = cleaned.replace(/\n{3,}/g, "\n\n").trim();
+  return cleaned;
+}
+
 export default function QuizViewer({
   questions,
   sessionId,
@@ -214,6 +239,20 @@ export default function QuizViewer({
   const [categories, setCategories] = useState<NotebookCategory[]>([]);
 
   const [judgments, setJudgments] = useState<Record<number, JudgmentState>>({});
+  // Latest entry ids, readable from judge callbacks that were created
+  // before the submit-time upsert resolved.
+  const entryIdsRef = useRef<Record<string, number>>({});
+  useEffect(() => {
+    // Sync in a passive effect (never during render) so the mirror always
+    // trails the state rather than tearing.
+    entryIdsRef.current = entryIds;
+  }, [entryIds]);
+  // Same mirror for judgments: the submit-time upsert resolves asynchronously
+  // and must see a verdict that landed while the request was in flight.
+  const judgmentsRef = useRef<Record<number, JudgmentState>>({});
+  useEffect(() => {
+    judgmentsRef.current = judgments;
+  }, [judgments]);
   const [answerViews, setAnswerViews] = useState<Record<number, AnswerView>>(
     {},
   );
@@ -224,6 +263,10 @@ export default function QuizViewer({
     Record<number, boolean>
   >({});
   const judgeHandlesRef = useRef<Map<number, QuizJudgeHandle>>(new Map());
+  // Per-question dedup key for the auto-judge pass. A Map (not a Set) so a
+  // retry on one question — which clears its judgment — can re-fire the
+  // judge without poisoning the guard for every other question.
+  const autoJudgeSignatureRef = useRef<Map<string, string>>(new Map());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(
@@ -303,20 +346,33 @@ export default function QuizViewer({
           // Rehydrate the AI judgment so the learner can keep reading
           // it across page refreshes. We only overwrite when local state
           // is still empty so an in-flight judge run isn't clobbered.
+          // The structured ``result`` verdict is restored alongside the
+          // prose so the Correct/Partial/Incorrect chip re-lights even
+          // before the learner re-runs the judge.
+          const persistedVerdict =
+            entry.result === "correct" ||
+            entry.result === "partial" ||
+            entry.result === "incorrect"
+              ? entry.result
+              : null;
           if (
             questionIndex !== undefined &&
-            entry.ai_judgment &&
-            entry.ai_judgment.length > 0
+            ((entry.ai_judgment && entry.ai_judgment.length > 0) ||
+              persistedVerdict !== null)
           ) {
+            const targetIndex = questionIndex;
             setJudgments((prev) => {
-              const current = prev[questionIndex];
-              if (current?.text || current?.isStreaming) return prev;
+              const current = prev[targetIndex];
+              if (current?.isStreaming) return prev;
+              if (current?.text && persistedVerdict === null) return prev;
               return {
                 ...prev,
-                [questionIndex]: {
-                  text: entry.ai_judgment ?? "",
+                [targetIndex]: {
+                  text: entry.ai_judgment ?? current?.text ?? "",
                   isStreaming: false,
                   error: null,
+                  verdict: persistedVerdict,
+                  confidence: entry.confidence ?? null,
                 },
               };
             });
@@ -422,21 +478,49 @@ export default function QuizViewer({
       questions.flatMap((question, questionIdx) => {
         const answer = answers[questionIdx];
         if (!answer?.submitted) return [];
+        const autoGradable = isAutoGradable(question);
+        const userAnswer = getUserAnswer(question, answer);
+        const judgment = judgments[questionIdx];
+        const judgeVerdict =
+          judgment?.verdict === "correct" ||
+          judgment?.verdict === "partial" ||
+          judgment?.verdict === "incorrect"
+            ? judgment.verdict
+            : null;
+        // A free-text / image answer that hasn't been through a judge yet is
+        // *pending*, not wrong: report ``null`` so the score tally counts it
+        // as ungraded instead of silently marking a good answer incorrect.
+        const pending =
+          !autoGradable &&
+          judgeVerdict === null &&
+          (userAnswer.length > 0 || answer.images.length > 0);
+        const binaryCorrect = autoGradable
+          ? isAnswerCorrect(question, answer)
+          : judgeVerdict === "correct";
+        const result: AssessmentResult = autoGradable
+          ? binaryCorrect
+            ? "correct"
+            : "incorrect"
+          : (judgeVerdict ?? "ungraded");
         return [
           {
             question_id: question.question_id,
             question: question.question,
             question_type: question.question_type,
             options: question.options ?? {},
-            user_answer: getUserAnswer(question, answer),
+            user_answer: userAnswer,
             correct_answer: question.correct_answer,
             explanation: question.explanation ?? "",
             difficulty: question.difficulty ?? "",
-            is_correct: isAnswerCorrect(question, answer),
+            is_correct: pending ? null : binaryCorrect,
+            // Auto-gradable types never run through the judge, so their
+            // structured verdict is the binary grade expanded to five states.
+            result,
+            confidence: autoGradable ? null : (judgment?.confidence ?? null),
           },
         ];
       }),
-    [answers, questions],
+    [answers, judgments, questions],
   );
 
   useEffect(() => {
@@ -486,6 +570,25 @@ export default function QuizViewer({
           filename: image.filename,
           mime_type: image.mime,
         }));
+        const autoGradable = isAutoGradable(question);
+        const userAnswer = getUserAnswer(question, answer);
+        // Open-ended types wait for the judge: report ``ungraded`` rather
+        // than the false "incorrect" an empty exact-match would produce.
+        // If a verdict was already reached (manual/auto judge before this
+        // upsert landed), its result wins so a submit-time placeholder can
+        // never overwrite a real grade.
+        const verdict = judgmentsRef.current[questionIndex]?.verdict ?? null;
+        const hasVerdict =
+          verdict === "correct" ||
+          verdict === "partial" ||
+          verdict === "incorrect";
+        const result: AssessmentResult = autoGradable
+          ? isAnswerCorrect(question, answer)
+            ? "correct"
+            : "incorrect"
+          : hasVerdict
+            ? verdict
+            : "ungraded";
         const entry = await upsertNotebookEntry({
           session_id: sessionId,
           turn_id: turnId,
@@ -496,11 +599,22 @@ export default function QuizViewer({
           correct_answer: question.correct_answer,
           explanation: question.explanation ?? "",
           difficulty: question.difficulty ?? "",
-          user_answer: getUserAnswer(question, answer),
+          user_answer: userAnswer,
           user_answer_images: imagePayload,
-          is_correct: isAnswerCorrect(question, answer),
+          is_correct: result === "correct",
+          result,
+          confidence: autoGradable
+            ? null
+            : (judgmentsRef.current[questionIndex]?.confidence ?? null),
         });
-        setEntryIds((prev) => ({ ...prev, [key]: entry.id }));
+        setEntryIds((prev) => {
+          const next = { ...prev, [key]: entry.id };
+          // Keep the ref current immediately: the judge may already be
+          // finishing, and its PATCH reads the id from this mirror before
+          // the state effect gets a chance to run.
+          entryIdsRef.current = next;
+          return next;
+        });
         setBookmarked((prev) => ({ ...prev, [key]: entry.bookmarked }));
         // Replace freshly-uploaded ``base64`` images with the
         // AttachmentStore URLs the server hands back, so subsequent
@@ -561,6 +675,9 @@ export default function QuizViewer({
       existing.close();
       judgeHandlesRef.current.delete(idx);
     }
+    // Retry invalidates the prior auto-judge for this question so the
+    // next submit re-fires the judge and re-lights the chip.
+    autoJudgeSignatureRef.current.delete(`${q?.question_id}:${idx}`);
   };
 
   const handlePickImageClick = useCallback(() => {
@@ -621,99 +738,172 @@ export default function QuizViewer({
     [answers, idx, updateAnswer],
   );
 
-  const handleAiJudge = useCallback(() => {
-    if (!q) return;
-    const answer = answers[idx] ?? EMPTY_ANSWER;
-    const userAnswer = getUserAnswer(q, answer);
-    if (!userAnswer && answer.images.length === 0) return;
+  const handleAiJudge = useCallback(
+    (
+      questionOverride?: QuizQuestion,
+      answerOverride?: AnswerState,
+      indexOverride?: number,
+    ) => {
+      const targetQ = questionOverride ?? q;
+      const targetIdx = indexOverride ?? idx;
+      if (!targetQ) return;
+      const targetAnswer = answerOverride ?? (answers[targetIdx] ?? EMPTY_ANSWER);
+      const userAnswer = getUserAnswer(targetQ, targetAnswer);
+      if (!userAnswer && targetAnswer.images.length === 0) return;
 
-    // Cancel any in-flight judge for this question before starting a new run.
-    const existing = judgeHandlesRef.current.get(idx);
-    if (existing) {
-      existing.close();
-      judgeHandlesRef.current.delete(idx);
-    }
+      // Cancel any in-flight judge for this question before starting a new run.
+      const existing = judgeHandlesRef.current.get(targetIdx);
+      if (existing) {
+        existing.close();
+        judgeHandlesRef.current.delete(targetIdx);
+      }
 
-    setJudgments((prev) => ({
-      ...prev,
-      [idx]: { text: "", isStreaming: true, error: null },
-    }));
-    setAnswerViews((prev) => ({ ...prev, [idx]: "judgment" }));
+      setJudgments((prev) => ({
+        ...prev,
+        [targetIdx]: { text: "", isStreaming: true, error: null },
+      }));
+      setAnswerViews((prev) => ({ ...prev, [targetIdx]: "judgment" }));
 
-    // Pass the UI language through; the backend falls back to English for
-    // any language it has no judge prompt for. Collapsing to "en" here
-    // meant a Ukrainian quiz was always graded in English.
-    const judgeLanguage = language;
+      // Pass the UI language through; the backend falls back to English for
+      // any language it has no judge prompt for. Collapsing to "en" here
+      // meant a Ukrainian quiz was always graded in English.
+      const judgeLanguage = language;
 
-    const handle = startQuizJudge(
-      {
-        question: q.question,
-        question_type: q.question_type ?? "",
-        options: q.options ?? null,
-        correct_answer: q.correct_answer ?? "",
-        explanation: q.explanation ?? "",
-        user_answer: userAnswer,
-        user_answer_images: answer.images.map((image) => ({
-          base64: image.base64,
-          url: image.url,
-          filename: image.filename,
-          mime_type: image.mime,
-        })),
-        language: judgeLanguage,
-      },
-      {
-        onChunk: (chunk) => {
-          setJudgments((prev) => {
-            const current = prev[idx] ?? EMPTY_JUDGMENT;
-            return {
-              ...prev,
-              [idx]: { ...current, text: current.text + chunk },
-            };
-          });
+      const handle = startQuizJudge(
+        {
+          question: targetQ.question,
+          question_type: targetQ.question_type ?? "",
+          options: targetQ.options ?? null,
+          correct_answer: targetQ.correct_answer ?? "",
+          explanation: targetQ.explanation ?? "",
+          user_answer: userAnswer,
+          user_answer_images: targetAnswer.images.map((image) => ({
+            base64: image.base64,
+            url: image.url,
+            filename: image.filename,
+            mime_type: image.mime,
+          })),
+          language: judgeLanguage,
         },
-        onDone: (finalText) => {
-          setJudgments((prev) => {
-            const current = prev[idx] ?? EMPTY_JUDGMENT;
-            return {
-              ...prev,
-              [idx]: {
-                ...current,
-                text: finalText || current.text,
-                isStreaming: false,
-              },
-            };
-          });
-          judgeHandlesRef.current.delete(idx);
-          // Persist the AI judgment text on the notebook entry so it
-          // survives a page refresh. Best-effort — a failed write just
-          // means the next reload won't have the judgment cached.
-          const key = q ? getQuestionKey(q, idx) : "";
-          const eId = key ? entryIds[key] : undefined;
-          if (eId && finalText.trim().length > 0) {
-            void updateNotebookEntry(eId, { ai_judgment: finalText }).catch(
-              () => {},
-            );
-          }
+        {
+          onChunk: (chunk) => {
+            setJudgments((prev) => {
+              const current = prev[targetIdx] ?? EMPTY_JUDGMENT;
+              return {
+                ...prev,
+                [targetIdx]: { ...current, text: current.text + chunk },
+              };
+            });
+          },
+          onDone: (finalText, structured) => {
+            const rawVerdict = structured?.verdict ?? null;
+            const verdict: "correct" | "incorrect" | "partial" | null =
+              rawVerdict === "correct" ||
+              rawVerdict === "incorrect" ||
+              rawVerdict === "partial"
+                ? rawVerdict
+                : null;
+            const confidence = structured?.confidence ?? null;
+            setJudgments((prev) => {
+              const current = prev[targetIdx] ?? EMPTY_JUDGMENT;
+              return {
+                ...prev,
+                [targetIdx]: {
+                  ...current,
+                  text: finalText || current.text,
+                  isStreaming: false,
+                  verdict,
+                  confidence,
+                },
+              };
+            });
+            judgeHandlesRef.current.delete(targetIdx);
+            // Persist prose + verdict in ONE write so the evaluation
+            // columns can never disagree with what the learner is
+            // looking at. Best-effort — a failed write just means the
+            // next reload won't have the judgment cached.
+            //
+            // Read the entry id from the ref, not the closed-over state:
+            // the auto-judge pass fires on the same tick as the submit-time
+            // upsert, so the state copy is still empty while the request
+            // that assigns the id is in flight.
+            const key = getQuestionKey(targetQ, targetIdx);
+            const eId = entryIdsRef.current[key];
+            if (eId) {
+              const patch: {
+                ai_judgment?: string;
+                result?: AssessmentResult;
+                confidence?: number | null;
+              } = {};
+              if (finalText.trim().length > 0) patch.ai_judgment = finalText;
+              if (verdict) patch.result = verdict;
+              if (confidence !== null && confidence !== undefined)
+                patch.confidence = confidence;
+              if (Object.keys(patch).length > 0) {
+                void updateNotebookEntry(eId, patch).catch(() => {});
+              }
+            }
+          },
+          onError: (message) => {
+            setJudgments((prev) => {
+              const current = prev[targetIdx] ?? EMPTY_JUDGMENT;
+              return {
+                ...prev,
+                [targetIdx]: {
+                  ...current,
+                  isStreaming: false,
+                  error: message,
+                },
+              };
+            });
+            judgeHandlesRef.current.delete(targetIdx);
+          },
         },
-        onError: (message) => {
-          setJudgments((prev) => {
-            const current = prev[idx] ?? EMPTY_JUDGMENT;
-            return {
-              ...prev,
-              [idx]: { ...current, isStreaming: false, error: message },
-            };
-          });
-          judgeHandlesRef.current.delete(idx);
-        },
-      },
-    );
-    judgeHandlesRef.current.set(idx, handle);
-  }, [answers, entryIds, idx, language, q]);
+      );
+      judgeHandlesRef.current.set(targetIdx, handle);
+    },
+    [answers, idx, language, q],
+  );
 
   const handleStopAiJudge = useCallback(() => {
     judgeHandlesRef.current.get(idx)?.cancel();
     judgeHandlesRef.current.delete(idx);
   }, [idx]);
+
+  // Auto-judge pass: the moment a non-gradable question (free text / image
+  // answer) is submitted, run the multimodal judge so the Correct/Partial/
+  // Incorrect chip lights up without a second click. The per-question
+  // signature records which questions have already auto-fired so a refresh
+  // that rehydrates an already-judged answer doesn't re-fire the judge;
+  // ``handleReset`` clears the entry so a retry can re-light it.
+  useEffect(() => {
+    if (!q || !ans.submitted) return;
+    if (isAutoGradable(q)) return;
+    // No turn identity means no notebook row to persist a verdict on; stay
+    // manual-only (matches the upsert path, which is also turn-guarded).
+    if (!sessionId || !turnId) return;
+    if (autoJudgeSignatureRef.current.has(`${q.question_id}:${idx}`)) return;
+    // A judgment already present (rehydrated verdict / in-flight stream)
+    // means this answer was handled — don't re-fire the judge.
+    const existing = judgments[idx];
+    if (existing?.isStreaming || existing?.verdict || existing?.text?.trim())
+      return;
+    autoJudgeSignatureRef.current.set(`${q.question_id}:${idx}`, "fired");
+    // The judge run opens a socket and then grows state from its own stream
+    // frames; deferring one tick keeps the effect body free of the
+    // synchronous setState the React Compiler rejects. ``handleAiJudge``
+    // re-checks that there is an answer (typed text or attached image).
+    const timer = setTimeout(() => handleAiJudge(), 0);
+    return () => clearTimeout(timer);
+  }, [
+    ans.submitted,
+    handleAiJudge,
+    idx,
+    judgments,
+    q,
+    sessionId,
+    turnId,
+  ]);
 
   const handleToggleAnswerView = useCallback(
     (view: AnswerView) => {
@@ -1214,17 +1404,45 @@ export default function QuizViewer({
             </button>
           ) : (
             <>
-              {isGradable && isCorrect !== null && (
-                <span
-                  className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
-                    isCorrect
-                      ? "bg-green-100 text-green-700 dark:bg-green-950/30 dark:text-green-400"
-                      : "bg-red-100 text-red-700 dark:bg-red-950/30 dark:text-red-400"
-                  }`}
-                >
-                  {isCorrect ? t("Correct") : t("Incorrect")}
-                </span>
-              )}
+              {(() => {
+                // Auto-gradable types resolve from the exact-string compare;
+                // free-text / image answers resolve from the judge's
+                // structured verdict. Until either lands, no chip — never a
+                // guess.
+                const judgeVerdict = judgments[idx]?.verdict;
+                const displayVerdict: "correct" | "incorrect" | "partial" | null =
+                  isGradable
+                    ? isCorrect === null
+                      ? null
+                      : isCorrect
+                        ? "correct"
+                        : "incorrect"
+                    : judgeVerdict === "correct"
+                      ? "correct"
+                      : judgeVerdict === "partial"
+                        ? "partial"
+                        : judgeVerdict === "incorrect"
+                          ? "incorrect"
+                          : null;
+                if (displayVerdict === null) return null;
+                return (
+                  <span
+                    className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                      displayVerdict === "correct"
+                        ? "bg-green-100 text-green-700 dark:bg-green-950/30 dark:text-green-400"
+                        : displayVerdict === "partial"
+                          ? "bg-amber-100 text-amber-700 dark:bg-amber-950/30 dark:text-amber-400"
+                          : "bg-red-100 text-red-700 dark:bg-red-950/30 dark:text-red-400"
+                    }`}
+                  >
+                    {displayVerdict === "correct"
+                      ? t("Correct")
+                      : displayVerdict === "partial"
+                        ? t("Partial")
+                        : t("Incorrect")}
+                  </span>
+                );
+              })()}
               <button
                 onClick={handleReset}
                 className="inline-flex items-center gap-1 rounded-lg bg-[var(--muted)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--muted-foreground)] transition-colors hover:text-[var(--foreground)]"
@@ -1237,7 +1455,9 @@ export default function QuizViewer({
                 const hasJudgment = j.text.length > 0 || j.error !== null;
                 return (
                   <button
-                    onClick={j.isStreaming ? handleStopAiJudge : handleAiJudge}
+                    onClick={
+                      j.isStreaming ? handleStopAiJudge : () => handleAiJudge()
+                    }
                     className="inline-flex items-center gap-1 rounded-lg border border-[var(--primary)]/60 bg-[var(--primary)]/10 px-2.5 py-1.5 text-[12px] font-medium text-[var(--primary)] transition-colors hover:bg-[var(--primary)]/15 disabled:opacity-50"
                   >
                     {j.isStreaming ? (
@@ -1361,7 +1581,7 @@ export default function QuizViewer({
                     ) : judgment.text ? (
                       <div className="text-[13px] leading-relaxed text-[var(--foreground)]">
                         <MarkdownRenderer
-                          content={judgment.text}
+                          content={cleanJudgeProse(judgment.text)}
                           variant="prose"
                           enableMath
                         />

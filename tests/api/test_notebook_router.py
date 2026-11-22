@@ -599,3 +599,100 @@ def test_assessment_v2_fields_round_trip_and_filters(store: SQLiteSessionStore) 
         )
         after = client.get("/api/question-notebook/entries").json()
         assert after["total"] == 3
+
+
+def test_patch_persists_structured_judge_verdict(store: SQLiteSessionStore) -> None:
+    """The AI judge writes its verdict back through the entry PATCH."""
+    session = asyncio.run(store.create_session())
+    asyncio.run(
+        store.upsert_notebook_entries(
+            session["id"],
+            [
+                {
+                    "question_id": "q2",
+                    "question": "求正方形边长。",
+                    "question_type": "short_answer",
+                    "user_answer": "",
+                    "is_correct": False,
+                    "result": "ungraded",
+                }
+            ],
+        )
+    )
+    eid = asyncio.run(store.list_notebook_entries())["items"][0]["id"]
+
+    with TestClient(_build_app(store)) as client:
+        resp = client.patch(
+            f"/api/question-notebook/entries/{eid}",
+            json={
+                "ai_judgment": "✅ 正确",
+                "result": "correct",
+                "confidence": 0.91,
+            },
+        )
+        assert resp.status_code == 200
+
+        entry = client.get("/api/question-notebook/entries").json()["items"][0]
+        assert entry["result"] == "correct"
+        assert entry["confidence"] == 0.91
+        assert entry["is_correct"] is True
+        assert entry["ai_judgment"] == "✅ 正确"
+
+
+def test_patch_rejects_unknown_verdict_by_normalising_it(store: SQLiteSessionStore) -> None:
+    session = asyncio.run(store.create_session())
+    asyncio.run(
+        store.upsert_notebook_entries(
+            session["id"],
+            [{"question_id": "q1", "question": "Q?", "is_correct": False}],
+        )
+    )
+    eid = asyncio.run(store.list_notebook_entries())["items"][0]["id"]
+
+    with TestClient(_build_app(store)) as client:
+        resp = client.patch(
+            f"/api/question-notebook/entries/{eid}",
+            json={"result": "mostly"},
+        )
+        assert resp.status_code == 200
+        entry = client.get("/api/question-notebook/entries").json()["items"][0]
+        assert entry["result"] == "ungraded"
+
+
+def test_quiz_results_do_not_downgrade_a_persisted_verdict(
+    store: SQLiteSessionStore,
+) -> None:
+    """The completion batch carries no judge verdict — keep the graded row."""
+    session = asyncio.run(store.create_session())
+    sid = session["id"]
+    answers = [
+        {
+            "question_id": "q2",
+            "question": "求正方形边长。",
+            "question_type": "short_answer",
+            "options": {},
+            "user_answer": "",
+            "correct_answer": "2.2 m",
+            "explanation": "",
+            "difficulty": "hard",
+            "is_correct": None,
+            "result": "ungraded",
+        }
+    ]
+
+    with TestClient(_build_app(store)) as client:
+        client.post(f"/api/sessions/{sid}/quiz-results", json={"answers": answers})
+        eid = client.get("/api/question-notebook/entries").json()["items"][0]["id"]
+        client.patch(
+            f"/api/question-notebook/entries/{eid}",
+            json={"result": "correct", "confidence": 0.88},
+        )
+
+        # The learner finishes the quiz → the client flushes the batch again
+        # with the same ungraded payload.
+        client.post(f"/api/sessions/{sid}/quiz-results", json={"answers": answers})
+
+        entry = client.get("/api/question-notebook/entries").json()["items"][0]
+        assert entry["result"] == "correct"
+        assert entry["confidence"] == 0.88
+        assert entry["is_correct"] is True

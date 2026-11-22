@@ -301,25 +301,19 @@ describe("QuizViewer smoke", () => {
     expect(mocks.recordQuizResults).not.toHaveBeenCalled();
   });
 
-  it("streams AI judge feedback into the judgment view (mock API)", async () => {
+  it("auto-judges a free-text answer on submit and persists the structured verdict", async () => {
     const user = userEvent.setup();
-    renderViewer([shortAnswerQuestion]);
+    renderViewer([shortAnswerQuestion], { sessionId: "s-1", turnId: "t-1" });
 
     const textarea = screen.getByPlaceholderText("Type your answer...");
     await user.type(textarea, "Light becomes sugar.");
     await user.click(screen.getByRole("button", { name: /Check Answer/ }));
 
-    // Free-text question graded against the reference first (label +
-    // tab can both render; at least the reference block must show).
-    expect(
-      screen.getAllByText("Reference Answer").length,
-    ).toBeGreaterThan(0);
-    expect(
-      screen.getByText("Plants convert light into chemical energy."),
-    ).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: /AI Judge/ }));
-    expect(mocks.startQuizJudge).toHaveBeenCalledTimes(1);
+    // Submitting a non-gradable question fires the multimodal judge without
+    // a second click — the verified regression from the v1.7.1 upgrade.
+    await waitFor(() => {
+      expect(mocks.startQuizJudge).toHaveBeenCalledTimes(1);
+    });
     const [payload] = mocks.startQuizJudge.mock.calls[0];
     expect(payload).toEqual(
       expect.objectContaining({
@@ -334,19 +328,121 @@ describe("QuizViewer smoke", () => {
       expect(screen.getByText("Judging...")).toBeInTheDocument();
     });
     act(() => {
-      mocks.judgeHandlers!.onDone("Plants use light to build glucose.");
+      mocks.judgeHandlers!.onDone("Plants use light to build glucose.", {
+        verdict: "correct",
+        confidence: 0.92,
+      });
     });
     await waitFor(() => {
       expect(
         screen.getByText("Plants use light to build glucose."),
       ).toBeInTheDocument();
     });
-    expect(screen.queryByText("Judging...")).toBeNull();
+    // The verdict chip lights up, and prose + verdict are persisted in one
+    // PATCH so the notebook columns agree with what the learner sees.
+    expect(screen.getByText("Correct")).toBeInTheDocument();
+    expect(mocks.updateNotebookEntry).toHaveBeenCalledWith(
+      11,
+      expect.objectContaining({
+        ai_judgment: "Plants use light to build glucose.",
+        result: "correct",
+        confidence: 0.92,
+      }),
+    );
+
     // The review block flipped to the judgment tab: the reference
     // section content is hidden (only its tab button remains).
     expect(
       screen.queryByText("Plants convert light into chemical energy."),
     ).toBeNull();
+  });
+
+  it("renders an amber Partial chip for a partially-correct judge verdict", async () => {
+    const user = userEvent.setup();
+    renderViewer([shortAnswerQuestion], { sessionId: "s-1", turnId: "t-1" });
+
+    await user.type(
+      screen.getByPlaceholderText("Type your answer..."),
+      "Plants use light.",
+    );
+    await user.click(screen.getByRole("button", { name: /Check Answer/ }));
+    await waitFor(() => {
+      expect(mocks.startQuizJudge).toHaveBeenCalledTimes(1);
+    });
+    act(() => {
+      mocks.judgeHandlers!.onDone("Partially right — mention glucose.", {
+        verdict: "partial",
+        confidence: 0.6,
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByText("Partial")).toBeInTheDocument();
+    });
+    expect(mocks.updateNotebookEntry).toHaveBeenCalledWith(
+      11,
+      expect.objectContaining({ result: "partial", confidence: 0.6 }),
+    );
+  });
+
+  it("reports an unjudged free-text answer as pending, not incorrect", async () => {
+    const user = userEvent.setup();
+    renderViewer([shortAnswerQuestion], { sessionId: "s-1", turnId: "t-1" });
+
+    await user.type(
+      screen.getByPlaceholderText("Type your answer..."),
+      "Light becomes sugar.",
+    );
+    await user.click(screen.getByRole("button", { name: /Check Answer/ }));
+
+    await waitFor(() => {
+      expect(mocks.recordQuizResults).toHaveBeenCalledTimes(1);
+    });
+    const [, answers] = mocks.recordQuizResults.mock.calls[0];
+    expect(answers).toEqual([
+      expect.objectContaining({
+        is_correct: null,
+        result: "ungraded",
+      }),
+    ]);
+  });
+
+  it("re-judge after an auto-judge run starts a fresh judge pass", async () => {
+    const user = userEvent.setup();
+    renderViewer([shortAnswerQuestion], { sessionId: "s-1", turnId: "t-1" });
+
+    await user.type(
+      screen.getByPlaceholderText("Type your answer..."),
+      "Light becomes sugar.",
+    );
+    await user.click(screen.getByRole("button", { name: /Check Answer/ }));
+    await waitFor(() => {
+      expect(mocks.startQuizJudge).toHaveBeenCalledTimes(1);
+    });
+    act(() => {
+      mocks.judgeHandlers!.onDone("Plants use light to build glucose.", {
+        verdict: "correct",
+        confidence: 0.9,
+      });
+    });
+
+    await user.click(screen.getByRole("button", { name: /Re-judge/ }));
+    expect(mocks.startQuizJudge).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the AI Judge button manual when no turn identity is available", async () => {
+    const user = userEvent.setup();
+    renderViewer([shortAnswerQuestion]);
+
+    await user.type(
+      screen.getByPlaceholderText("Type your answer..."),
+      "Light becomes sugar.",
+    );
+    await user.click(screen.getByRole("button", { name: /Check Answer/ }));
+
+    // Without a turn there is nowhere to persist a verdict, so the auto
+    // pass stays off and the learner still gets the manual button.
+    expect(screen.getByRole("button", { name: /AI Judge/ })).toBeInTheDocument();
+    expect(mocks.startQuizJudge).not.toHaveBeenCalled();
   });
 
   it("closes in-flight judge handles on unmount", async () => {

@@ -425,6 +425,15 @@ export async function updateNotebookEntry(
     followup_session_id?: string;
     ai_judgment?: string;
     resolved?: boolean;
+    /**
+     * Binary projection of the structured verdict. The backend derives it
+     * from ``result`` when both are present, so callers normally only pass
+     * ``result`` (plus ``confidence``) and let the server keep the
+     * evaluation columns consistent.
+     */
+    is_correct?: boolean;
+    result?: AssessmentResult;
+    confidence?: number | null;
   },
 ): Promise<void> {
   const response = await apiFetch(

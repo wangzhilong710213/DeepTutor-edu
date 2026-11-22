@@ -11,9 +11,15 @@ from typing import Any, Literal
 import uuid as _uuid
 
 from fastapi import APIRouter, HTTPException, Query, Response
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
-from deeptutor.core.assessment import AssessmentResult, AssessmentSource, QuestionOriginType
+from deeptutor.core.assessment import (
+    ASSESSMENT_RESULTS,
+    DEFAULT_ASSESSMENT_RESULT,
+    AssessmentResult,
+    AssessmentSource,
+    QuestionOriginType,
+)
 from deeptutor.services.session import get_sqlite_session_store
 from deeptutor.services.storage import get_attachment_store
 
@@ -21,6 +27,33 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 ScoreTrend = Literal["new", "improved", "declined", "unchanged"]
+
+
+def _coerce_assessment_result(value: Any) -> str:
+    """Normalise a free-form ``result`` value onto the known enum.
+
+    The notebook API is also exercised by older clients and by non-quiz
+    sources that don't know the structured verdict yet, so an unknown /
+    empty value degrades to the "never graded" default instead of failing
+    the whole upsert — that is exactly what ``ungraded`` means.
+    """
+    if isinstance(value, str) and value in ASSESSMENT_RESULTS:
+        return value
+    return DEFAULT_ASSESSMENT_RESULT
+
+
+def _coerce_confidence(value: Any) -> float | None:
+    """Clamp a judge confidence onto ``[0, 1]``; drop anything unparsable."""
+    if value is None:
+        return None
+    try:
+        parsed = round(float(value), 4)
+    except (TypeError, ValueError):
+        return None
+    if not 0.0 <= parsed <= 1.0:
+        return None
+    return parsed
+
 
 # ── Models ────────────────────────────────────────────────────────
 
@@ -97,6 +130,30 @@ class EntryUpdateRequest(BaseModel):
     followup_session_id: str | None = None
     ai_judgment: str | None = None
     resolved: bool | None = None
+    # Structured AI-judge verdict written back right after the judge's `done`
+    # frame lands. ``is_correct`` is the binary projection the evaluation
+    # dashboards consume; ``result`` carries the five-state verdict and
+    # ``confidence`` its 0..1 certainty.
+    is_correct: bool | None = None
+    result: str | None = None
+    confidence: float | None = None
+
+    @field_validator("result", mode="before")
+    @classmethod
+    def _coerce_result(cls, value: Any) -> Any:
+        # ``None`` means "field was not provided on this PATCH" — keep it
+        # absent so the store's allowlist filters it out. Only a real value
+        # (including an invalid one, which we normalise) gets coerced.
+        if value is None:
+            return None
+        return _coerce_assessment_result(value)
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _coerce_confidence_value(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        return _coerce_confidence(value)
 
 
 class CategoryCreateRequest(BaseModel):

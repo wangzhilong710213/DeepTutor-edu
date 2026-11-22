@@ -1258,3 +1258,134 @@ def test_branch_context_messages_carry_private_metadata(store: SQLiteSessionStor
     messages = asyncio.run(store.get_messages_for_context(session["id"], leaf_message_id=leaf))
 
     assert messages[-1]["metadata"]["provider_response_state"] == state
+
+
+# ---------------------------------------------------------------------------
+# Structured judge verdict (result / confidence) persistence
+# ---------------------------------------------------------------------------
+
+
+def _upsert_one(store: SQLiteSessionStore, session_id: str, **overrides) -> None:
+    item = {
+        "question_id": "q_1",
+        "question": "求正方形边长。",
+        "question_type": "short_answer",
+        "user_answer": "",
+        "user_answer_images": [
+            {
+                "id": "img-1",
+                "url": "/files/attachments/img-1/1.png",
+                "filename": "1.png",
+                "mime_type": "image/png",
+            }
+        ],
+        "is_correct": False,
+        "result": "ungraded",
+    }
+    item.update(overrides)
+    asyncio.run(store.upsert_notebook_entries(session_id, [item]))
+
+
+def _only_entry(store: SQLiteSessionStore) -> dict:
+    return asyncio.run(store.list_notebook_entries())["items"][0]
+
+
+def test_patch_verdict_derives_is_correct_and_resolved(store: SQLiteSessionStore) -> None:
+    session = asyncio.run(store.create_session())
+    _upsert_one(store, session["id"])
+    entry = _only_entry(store)
+    assert entry["result"] == "ungraded"
+    assert entry["is_correct"] is False
+
+    updated = asyncio.run(
+        store.update_notebook_entry(
+            entry["id"],
+            {"result": "correct", "confidence": 0.92, "ai_judgment": "✅ 正确"},
+        )
+    )
+
+    assert updated is True
+    after = _only_entry(store)
+    assert after["result"] == "correct"
+    assert after["confidence"] == 0.92
+    assert after["is_correct"] is True
+    assert after["resolved"] is True
+    assert after["ai_judgment"] == "✅ 正确"
+
+
+def test_patch_partial_keeps_item_unresolved(store: SQLiteSessionStore) -> None:
+    session = asyncio.run(store.create_session())
+    _upsert_one(store, session["id"])
+    entry = _only_entry(store)
+
+    asyncio.run(
+        store.update_notebook_entry(entry["id"], {"result": "partial", "confidence": 0.5})
+    )
+
+    after = _only_entry(store)
+    assert after["result"] == "partial"
+    assert after["is_correct"] is False
+    assert after["resolved"] is False
+
+
+def test_patch_ungraded_clears_a_stale_verdict(store: SQLiteSessionStore) -> None:
+    session = asyncio.run(store.create_session())
+    _upsert_one(store, session["id"])
+    entry = _only_entry(store)
+    asyncio.run(store.update_notebook_entry(entry["id"], {"result": "correct", "confidence": 0.9}))
+
+    asyncio.run(store.update_notebook_entry(entry["id"], {"result": "ungraded"}))
+
+    after = _only_entry(store)
+    assert after["result"] == "ungraded"
+    assert after["is_correct"] is False
+    assert after["confidence"] is None
+
+
+def test_patch_out_of_range_confidence_is_dropped(store: SQLiteSessionStore) -> None:
+    session = asyncio.run(store.create_session())
+    _upsert_one(store, session["id"])
+    entry = _only_entry(store)
+
+    asyncio.run(
+        store.update_notebook_entry(entry["id"], {"result": "correct", "confidence": 1.7})
+    )
+
+    assert _only_entry(store)["confidence"] is None
+
+
+def test_reupsert_without_a_verdict_does_not_downgrade_a_graded_row(
+    store: SQLiteSessionStore,
+) -> None:
+    """``record_quiz_results`` re-upserts every question — it must not reset a verdict."""
+    session = asyncio.run(store.create_session())
+    _upsert_one(store, session["id"])
+    entry = _only_entry(store)
+    asyncio.run(store.update_notebook_entry(entry["id"], {"result": "correct", "confidence": 0.9}))
+
+    _upsert_one(
+        store,
+        session["id"],
+        result="ungraded",
+        is_correct=False,
+        preserve_existing_verdict=True,
+    )
+
+    after = _only_entry(store)
+    assert after["result"] == "correct"
+    assert after["is_correct"] is True
+    assert after["confidence"] == 0.9
+
+
+def test_retry_resubmit_still_clears_the_verdict(store: SQLiteSessionStore) -> None:
+    """A learner's retry is a fresh submission, not a bookkeeping re-upsert."""
+    session = asyncio.run(store.create_session())
+    _upsert_one(store, session["id"])
+    entry = _only_entry(store)
+    asyncio.run(store.update_notebook_entry(entry["id"], {"result": "correct", "confidence": 0.9}))
+
+    _upsert_one(store, session["id"], result="ungraded", is_correct=False)
+
+    after = _only_entry(store)
+    assert after["result"] == "ungraded"
+    assert after["is_correct"] is False

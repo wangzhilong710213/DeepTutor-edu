@@ -97,6 +97,9 @@ cd web && PW_SERIAL=1 npx playwright test tests/e2e/edu-console.audit.ts
 | 前端 node | 1340 passed |
 | 前端 vitest | 1175 passed |
 
+> 2026-11-08 补：结构化判分修复后前端 vitest **1181 passed**（`QuizViewer.smoke` 新增 6 例）；
+> 后端 `test_quiz_judge_unit` 64、`test_notebook_router` 18 全绿。
+
 > 131 个后端失败**全部**是本机 Windows 环境问题：符号链接需管理员（WinError 1314）、
 > POSIX 权限 `0o600` 不支持、进程组信号、sandbox 子进程。
 > 比对方法：与 `DeepTutor-backup/upgrade-1.7.1/S1-baseline/pytest-failed-xdist.txt` 做集合差集。
@@ -195,6 +198,10 @@ deeptutor skill <subcommand>
 | edu_role 双轨 | `api/routers/auth.py` + `lib/admin-api.ts` + `admin/users/page.tsx` + `EduRoleEditor.tsx` | 与上游 `Role` 正交 |
 | persona 锁定 | `useAuthStatus.learningPolicy.lockedPersona` → `ChatWorkspace` → `ChatComposer` → `AnswerModeMenu` | 后端 `locked_persona` 的前端镜像 |
 | exec 三态授权 | `features/multi-user/components/GrantEditor.tsx` | `ExecModePill`（follow/off/force-on） |
+| **主观题结构化判分** | `api/routers/quiz_judge.py`（提示词 fenced JSON + `_extract_structured_verdict` + `done` 帧 `structured`）、`api/routers/question_notebook.py`（PATCH 的 `is_correct/result/confidence`）、`services/session/sqlite_store.py`（verdict 派生 `is_correct`/`resolved` + `preserve_existing_verdict`）、`web/components/quiz/QuizViewer.tsx`（`JudgmentState.verdict` + 三态徽标 + 提交即自动判分） | 对应本地提交 `81ca2194`，**上游无**；v1.7.1 升级漏放导致图片作答无对错徽标。校验：`git merge-base --is-ancestor 81ca2194 HEAD` |
+
+> **升级前自检**：逐条执行 `git merge-base --is-ancestor <本地提交> HEAD`，非 0 即表示该能力未重放。
+> 已知必须重放的本地提交：`81ca2194`（结构化判分）。
 
 ---
 

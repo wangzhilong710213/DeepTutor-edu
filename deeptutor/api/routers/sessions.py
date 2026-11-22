@@ -896,7 +896,18 @@ async def record_quiz_results(session_id: str, payload: QuizResultsRequest):
     try:
         notebook_count = await store.upsert_notebook_entries(
             session_id,
-            [{**item.model_dump(), "turn_id": payload.turn_id} for item in payload.answers],
+            [
+                # The client submits one batch when the quiz completes, but
+                # that batch carries no judge verdict for free-text / image
+                # answers. Opt into "don't downgrade an existing verdict" so
+                # this bookkeeping write can't reset a graded row.
+                {
+                    **item.model_dump(),
+                    "turn_id": payload.turn_id,
+                    "preserve_existing_verdict": True,
+                }
+                for item in payload.answers
+            ],
         )
     except Exception:
         logger.warning(

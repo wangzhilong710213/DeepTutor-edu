@@ -3448,13 +3448,25 @@ class SQLiteSessionStore:
             is_correct = 1 if item.get("is_correct") else 0
             existing = conn.execute(
                 """
-                SELECT is_correct FROM notebook_entries
+                SELECT is_correct, result FROM notebook_entries
                 WHERE origin_type = ? AND origin_ref = ?
                   AND turn_id = ? AND question_id = ?
                 """,
                 (origin_type, origin_ref, turn_id, question_id),
             ).fetchone()
             previous = bool(existing["is_correct"]) if existing is not None else None
+            if (
+                item.get("preserve_existing_verdict")
+                and existing is not None
+                and existing["result"] in ("correct", "partial", "incorrect")
+                and (item.get("result") or "ungraded") == "ungraded"
+            ):
+                # ``record_quiz_results`` re-upserts every question when the
+                # quiz completes, but its payload has no judge verdict for
+                # free-text / image answers. Letting it through would reset a
+                # graded row to "ungraded" and drop it from the evaluation
+                # stats; the caller opts into "don't downgrade a verdict".
+                continue
             if previous is None or previous == bool(is_correct):
                 score_trend = "new" if previous is None else "unchanged"
             else:
@@ -4581,10 +4593,46 @@ class SQLiteSessionStore:
             "is_correct",
             "ai_judgment",
             "resolved",
+            "result",
+            "confidence",
         }
         fields = {k: v for k, v in updates.items() if k in allowed}
         if not fields:
             return False
+        # ── Verdict invariant (mirrors ``_notebook_assessment_values``) ──
+        # The judge writes ``result`` as the authoritative verdict; the
+        # binary ``is_correct`` and the review ``resolved`` flag are derived
+        # from it so the evaluation dashboards (which aggregate
+        # ``is_correct``) can never disagree with what the learner saw.
+        result = fields.get("result")
+        if result is not None:
+            result = str(result)
+            if result not in ASSESSMENT_RESULTS:
+                result = "ungraded"
+            fields["result"] = result
+            if result == "correct":
+                fields["is_correct"] = 1
+                fields["resolved"] = 1
+            else:
+                # Matches ``_notebook_assessment_values``: only a full
+                # "correct" verdict resolves a review item, and everything
+                # else clears the binary flag.
+                fields["is_correct"] = 0
+                fields["resolved"] = 0
+                if result == "ungraded":
+                    # ``confidence`` is meaningless without a real verdict —
+                    # drop a stale value so it can't outlive the verdict it
+                    # belonged to.
+                    fields["confidence"] = None
+        if "confidence" in fields and fields["confidence"] is not None:
+            try:
+                confidence = round(float(fields["confidence"]), 4)
+            except (TypeError, ValueError):
+                confidence = None
+            if confidence is not None and not 0.0 <= confidence <= 1.0:
+                confidence = None
+            fields["confidence"] = confidence
+
         fields["updated_at"] = time.time()
         if "bookmarked" in fields:
             fields["bookmarked"] = 1 if fields["bookmarked"] else 0

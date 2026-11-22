@@ -31,6 +31,7 @@ from deeptutor.api.routers.quiz_judge import (
     SUPPORTED_JUDGE_LANGUAGES,
     _build_judge_user_prompt,
     _build_multimodal_user_content,
+    _extract_structured_verdict,
     _guess_image_mime,
 )
 
@@ -54,6 +55,15 @@ def _judge_payload(**overrides) -> dict:
     }
     payload.update(overrides)
     return payload
+
+
+def _done_frame(verdict: str = "ungraded", confidence: float | None = None) -> dict:
+    """The terminal judge frame, including the machine-readable verdict."""
+    return {
+        "type": "done",
+        "content": "",
+        "structured": {"verdict": verdict, "confidence": confidence},
+    }
 
 
 class _ScriptedStream:
@@ -188,6 +198,64 @@ def _judge_client(monkeypatch, stream: _ScriptedStream) -> TestClient:
 # ---------------------------------------------------------------------------
 # Prompt assembly (pure functions)
 # ---------------------------------------------------------------------------
+
+
+class TestExtractStructuredVerdict:
+    """The fenced-JSON verdict block is the only machine-readable signal."""
+
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            (
+                "✅ Correct — 4 is right.\n\n```json\n"
+                '{"verdict": "correct", "confidence": 0.9}\n```',
+                ("correct", 0.9),
+            ),
+            (
+                "⚠️ Partially correct.\n```json\n"
+                '{"verdict": "partial", "confidence": 0.55}\n```',
+                ("partial", 0.55),
+            ),
+            (
+                "❌ Incorrect.\n```json\n"
+                '{"verdict": "incorrect", "confidence": 1}\n```',
+                ("incorrect", 1.0),
+            ),
+            # No JSON block at all — the shell of a model that ignored the
+            # instruction degrades to "we don't know", never "incorrect".
+            ("✅ Correct, no block here.", ("ungraded", None)),
+            # Out-of-range confidence is dropped, the verdict survives.
+            (
+                '```json\n{"verdict": "correct", "confidence": 1.7}\n```',
+                ("correct", None),
+            ),
+            # Unknown verdict label is not trusted.
+            (
+                '```json\n{"verdict": "mostly", "confidence": 0.8}\n```',
+                ("ungraded", None),
+            ),
+            # Malformed JSON.
+            ('```json\n{"verdict": "correct",\n```', ("ungraded", None)),
+        ],
+    )
+    def test_parses_only_the_valid_fenced_block(self, text, expected):
+        assert _extract_structured_verdict(text) == expected
+
+    def test_last_block_wins_when_the_prose_documents_the_schema(self):
+        text = (
+            'Example format: ```json\n{"verdict": "correct", "confidence": 0.1}\n```\n'
+            'Actual verdict: ```json\n{"verdict": "incorrect", "confidence": 0.95}\n```'
+        )
+        assert _extract_structured_verdict(text) == ("incorrect", 0.95)
+
+    def test_zero_confidence_is_preserved(self):
+        text = '```json\n{"verdict": "partial", "confidence": 0}\n```'
+        assert _extract_structured_verdict(text) == ("partial", 0.0)
+
+    def test_temp_prompts_ask_for_the_json_block(self):
+        # The parser is useless if the prompt never asks for the block.
+        for language in ("zh", "en"):
+            assert "```json" in _JUDGE_SYSTEM_PROMPTS[language]
 
 
 class TestGuessImageMime:
@@ -502,7 +570,7 @@ class TestJudgeVerdicts:
             assert ws.receive_json() == {"type": "started"}
             assert ws.receive_json() == {"type": "text", "content": verdict_chunks[0]}
             assert ws.receive_json() == {"type": "text", "content": verdict_chunks[1]}
-            assert ws.receive_json() == {"type": "done"}
+            assert ws.receive_json() == _done_frame()
 
         assert len(stream.calls) == 1
         call = stream.calls[0]
@@ -521,7 +589,43 @@ class TestJudgeVerdicts:
             ws.send_json(_judge_payload())
             assert ws.receive_json() == {"type": "started"}
             assert ws.receive_json() == {"type": "text", "content": "real text"}
-            assert ws.receive_json() == {"type": "done"}
+            assert ws.receive_json() == _done_frame()
+
+    def test_done_frame_carries_the_parsed_verdict(self, ws_token, reset_spy, monkeypatch):
+        """The judge's trailing JSON block rides the terminal frame."""
+        stream = _ScriptedStream(
+            [
+                "✅ Correct — 4 is right.",
+                '\n```json\n{"verdict": "correct", "confidence": 0.88}\n```',
+            ]
+        )
+        client = _judge_client(monkeypatch, stream)
+        with client.websocket_connect("/ws/questions/judge") as ws:
+            ws.send_json(_judge_payload())
+            assert ws.receive_json() == {"type": "started"}
+            assert ws.receive_json() == {
+                "type": "text",
+                "content": "✅ Correct — 4 is right.",
+            }
+            assert ws.receive_json() == {
+                "type": "text",
+                "content": '\n```json\n{"verdict": "correct", "confidence": 0.88}\n```',
+            }
+            assert ws.receive_json() == _done_frame("correct", 0.88)
+
+    def test_done_frame_exposes_the_raw_text_to_the_client(
+        self, ws_token, reset_spy, monkeypatch
+    ):
+        """The prose stream is untouched — only the terminal frame is extended."""
+        chunks = ["❌ Incorrect.", '\n```json\n{"verdict": "incorrect", "confidence": 0.7}\n```']
+        stream = _ScriptedStream(chunks)
+        client = _judge_client(monkeypatch, stream)
+        with client.websocket_connect("/ws/questions/judge") as ws:
+            ws.send_json(_judge_payload(user_answer="5"))
+            assert ws.receive_json() == {"type": "started"}
+            assert ws.receive_json() == {"type": "text", "content": chunks[0]}
+            assert ws.receive_json() == {"type": "text", "content": chunks[1]}
+            assert ws.receive_json() == _done_frame("incorrect", 0.7)
 
 
 class TestJudgeRequestValidation:
@@ -574,7 +678,7 @@ class TestJudgeLanguage:
             ws.send_json(_judge_payload(language="uk"))
             assert ws.receive_json() == {"type": "started"}
             assert ws.receive_json() == {"type": "text", "content": "добре"}
-            assert ws.receive_json() == {"type": "done"}
+            assert ws.receive_json() == _done_frame()
         assert stream.calls[0]["system_prompt"] == _JUDGE_SYSTEM_PROMPTS["uk"]
 
     def test_unsupported_language_falls_back_to_interface_language(
@@ -587,7 +691,7 @@ class TestJudgeLanguage:
             ws.send_json(_judge_payload(language="klingon"))
             assert ws.receive_json() == {"type": "started"}
             assert ws.receive_json() == {"type": "text", "content": "gut"}
-            assert ws.receive_json() == {"type": "done"}
+            assert ws.receive_json() == _done_frame()
         assert stream.calls[0]["system_prompt"] == _JUDGE_SYSTEM_PROMPTS["de"]
 
     def test_unsupported_interface_language_falls_back_to_english(
@@ -600,7 +704,7 @@ class TestJudgeLanguage:
             ws.send_json(_judge_payload(language=""))
             assert ws.receive_json() == {"type": "started"}
             assert ws.receive_json() == {"type": "text", "content": "ok"}
-            assert ws.receive_json() == {"type": "done"}
+            assert ws.receive_json() == _done_frame()
         assert stream.calls[0]["system_prompt"] == _JUDGE_SYSTEM_PROMPTS["en"]
 
     def test_supported_languages_mirror_available_prompts(self):
@@ -633,7 +737,7 @@ class TestJudgeImages:
             ws.send_json(payload)
             assert ws.receive_json() == {"type": "started"}
             assert ws.receive_json() == {"type": "text", "content": "looking at your sketch"}
-            assert ws.receive_json() == {"type": "done"}
+            assert ws.receive_json() == _done_frame()
 
         call = stream.calls[0]
         messages = call["messages"]
@@ -671,7 +775,7 @@ class TestJudgeImages:
             ws.send_json(payload)
             assert ws.receive_json() == {"type": "started"}
             assert ws.receive_json() == {"type": "text", "content": "text-only feedback"}
-            assert ws.receive_json() == {"type": "done"}
+            assert ws.receive_json() == _done_frame()
 
         call = stream.calls[0]
         assert "messages" not in call
@@ -693,7 +797,7 @@ class TestJudgeImages:
             ws.send_json(payload)
             assert ws.receive_json() == {"type": "started"}
             assert ws.receive_json() == {"type": "text", "content": "ok"}
-            assert ws.receive_json() == {"type": "done"}
+            assert ws.receive_json() == _done_frame()
 
         user_content = stream.calls[0]["messages"][1]["content"]
         assert user_content[1] == {
@@ -718,7 +822,7 @@ class TestJudgeImages:
             ws.send_json(payload)
             assert ws.receive_json() == {"type": "started"}
             assert ws.receive_json() == {"type": "text", "content": "ok"}
-            assert ws.receive_json() == {"type": "done"}
+            assert ws.receive_json() == _done_frame()
 
         assert "messages" not in stream.calls[0]
         assert "attached an image" not in stream.calls[0]["prompt"]
@@ -736,7 +840,7 @@ class TestJudgeImages:
             ws.send_json(payload)
             assert ws.receive_json() == {"type": "started"}
             assert ws.receive_json() == {"type": "text", "content": "fine"}
-            assert ws.receive_json() == {"type": "done"}
+            assert ws.receive_json() == _done_frame()
         # "data:...," splits to an empty payload — falsy, treated as no image
         assert "messages" not in stream.calls[0]
         assert "attached an image" not in stream.calls[0]["prompt"]
@@ -752,7 +856,7 @@ class TestJudgeImages:
             ws.send_json(payload)
             assert ws.receive_json() == {"type": "started"}
             assert ws.receive_json() == {"type": "text", "content": "fine"}
-            assert ws.receive_json() == {"type": "done"}
+            assert ws.receive_json() == _done_frame()
         assert "messages" not in stream.calls[0]
         assert "attached an image" not in stream.calls[0]["prompt"]
 
@@ -831,7 +935,7 @@ class TestJudgeDisconnectAndCleanup:
 
         asyncio.run(quiz_judge.websocket_quiz_judge(socket))
 
-        assert socket.sent[-1] == {"type": "done"}
+        assert socket.sent[-1] == _done_frame()
         raising_reset.assert_called_once_with(ws_token)
 
     def test_missing_question_cleanup_failures_are_swallowed(self, ws_token, monkeypatch):
