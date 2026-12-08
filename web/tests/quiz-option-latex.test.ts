@@ -52,7 +52,7 @@ test("QuizViewer enables math for the question and every generated review field"
 
   for (const marker of [
     "content={q.question}",
-    "content={judgment.text}",
+    "content={cleanJudgeProse(judgment.text)}",
     ": q.correct_answer",
     "content={q.explanation}",
   ]) {
