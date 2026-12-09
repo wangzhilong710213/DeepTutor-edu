@@ -271,3 +271,128 @@ def test_client_disconnect_is_not_reported_as_error(monkeypatch, tmp_path: Path,
     assert frame["data"]["stage"] == "completed"
     noisy = [record.getMessage() for record in caplog.records]
     assert not noisy, f"disconnect path produced warning-level logs: {noisy}"
+
+
+# ---------------------------------------------------------------------------
+# Multi-worker progress sockets: task ids are process-local, so "this worker
+# never saw the task" must not be mistaken for "the task died".
+# ---------------------------------------------------------------------------
+
+
+def _fresh_timestamp() -> str:
+    from datetime import datetime
+
+    return datetime.now().isoformat()
+
+
+class _ForeignWorkerTaskManager:
+    """Stands in for a worker that does not own the task id."""
+
+    @staticmethod
+    def get_instance() -> "_ForeignWorkerTaskManager":
+        return _ForeignWorkerTaskManager()
+
+    def get_task_metadata(self, _task_id: str) -> dict:
+        return {}
+
+
+def _patch_task_manager(monkeypatch) -> None:
+    monkeypatch.setattr(knowledge_router, "TaskIDManager", _ForeignWorkerTaskManager)
+
+
+def test_live_snapshot_owned_by_another_worker_is_not_interrupted(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A fresh live snapshot proves the owner is alive on another worker.
+
+    Regression: the socket used to fabricate ``knowledge_task_interrupted`` and
+    persist it into kb_config.json (status=error) while the owning worker kept
+    indexing — the UI then showed failure for a KB that finished successfully.
+    """
+    base_dir = tmp_path / "knowledge_bases"
+    _write_progress(
+        base_dir,
+        {
+            "task_id": "live-elsewhere",
+            "stage": "processing_documents",
+            "message": "working",
+            "progress_percent": 40,
+            "timestamp": _fresh_timestamp(),
+        },
+    )
+    _patch_task_manager(monkeypatch)
+
+    with _client(monkeypatch, base_dir).websocket_connect(
+        "/ws/knowledge-bases/kb/progress?task_id=live-elsewhere"
+    ) as websocket:
+        frame = websocket.receive_json()
+
+    assert frame["data"]["stage"] != "error"
+    assert frame["data"].get("error_code") != "knowledge_task_interrupted"
+    persisted = json.loads((base_dir / "kb" / ".progress.json").read_text(encoding="utf-8"))
+    assert persisted["stage"] == "processing_documents"
+    assert not persisted.get("error_code")
+
+
+def test_live_snapshot_with_ready_index_reports_completed(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Fresh snapshot + a ready index on disk: report the durable truth."""
+    base_dir = tmp_path / "knowledge_bases"
+    _write_progress(
+        base_dir,
+        {
+            "task_id": "ready-elsewhere",
+            "stage": "processing_documents",
+            "message": "working",
+            "progress_percent": 90,
+            "timestamp": _fresh_timestamp(),
+        },
+    )
+    _patch_task_manager(monkeypatch)
+
+    class _ReadyKBManager:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def get_info(self, _name: str) -> dict:
+            return {"statistics": {"rag_initialized": True}}
+
+    monkeypatch.setattr(knowledge_router, "KnowledgeBaseManager", _ReadyKBManager)
+
+    with _client(monkeypatch, base_dir).websocket_connect(
+        "/ws/knowledge-bases/kb/progress?task_id=ready-elsewhere"
+    ) as websocket:
+        frame = websocket.receive_json()
+
+    assert frame["data"]["stage"] == "completed"
+    persisted = json.loads((base_dir / "kb" / ".progress.json").read_text(encoding="utf-8"))
+    assert persisted["stage"] == "processing_documents"
+
+
+def test_stale_snapshot_unknown_to_this_worker_still_interrupts(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """The genuine restart case keeps its retryable failure."""
+    base_dir = tmp_path / "knowledge_bases"
+    _write_progress(
+        base_dir,
+        {
+            "task_id": "stale-everywhere",
+            "stage": "processing_documents",
+            "message": "working",
+            "progress_percent": 40,
+            "timestamp": "2026-09-02T00:00:00",
+        },
+    )
+    _patch_task_manager(monkeypatch)
+
+    with _client(monkeypatch, base_dir).websocket_connect(
+        "/ws/knowledge-bases/kb/progress?task_id=stale-everywhere"
+    ) as websocket:
+        frame = websocket.receive_json()
+
+    assert frame["data"]["stage"] == "error"
+    assert frame["data"]["error_code"] == "knowledge_task_interrupted"
+    persisted = json.loads((base_dir / "kb" / ".progress.json").read_text(encoding="utf-8"))
+    assert persisted["stage"] == "error"

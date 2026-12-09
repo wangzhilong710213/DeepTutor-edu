@@ -1556,6 +1556,20 @@ class KnowledgeBaseManager:
             # See issue #418.
             status = "ready"
             progress = None
+        elif (
+            status == "error"
+            and has_ready_provider
+            and isinstance(progress, dict)
+            and progress.get("error_code") == "knowledge_task_interrupted"
+        ):
+            # Multi-worker deployments used to fabricate this error when a
+            # progress socket landed on a worker that did not own the task id
+            # (task ids are process-local). The index itself finished and a
+            # ready version exists, so the failure claim is disproved by disk
+            # state. Self-heal the reported status; the next legitimate
+            # status write persists it to kb_config.json.
+            status = "ready"
+            progress = None
         elif not status and dir_exists:
             rag_storage_dir = kb_dir / "rag_storage"
             if has_ready_provider:

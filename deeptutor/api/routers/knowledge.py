@@ -4622,6 +4622,16 @@ def _progress_age_seconds(timestamp: object) -> float | None:
         return None
 
 
+#: A live progress snapshot younger than this is treated as proof that some
+#: worker is still driving the task. Task ids themselves are process-local
+#: (``TaskIDManager`` keeps them in memory), so with multiple uvicorn workers
+#: a progress socket can land on a process that never saw the task while its
+#: real owner keeps indexing on another worker. The shared snapshot file is
+#: the only cross-process evidence available, so freshness — not "does this
+#: process know the id" — decides liveness.
+_LIVE_TASK_FRESHNESS_SECONDS = 120
+
+
 @ws_router.websocket("/knowledge-bases/{kb_name}/progress")
 async def websocket_progress(websocket: WebSocket, kb_name: str):
     """WebSocket endpoint for real-time progress updates"""
@@ -4672,51 +4682,87 @@ async def websocket_progress(websocket: WebSocket, kb_name: str):
                 return
 
             if not task_metadata:
-                # Task IDs and background asyncio tasks are process-local. If
-                # the browser reconnects with an expected id that this process
-                # does not know, the server was restarted (or the task was
-                # evicted) and it cannot ever produce another event. Convert
-                # that orphan into a durable, retryable terminal state so both
-                # SSE and WebSocket consumers settle immediately.
-                error_message = (
-                    "Knowledge-base processing was interrupted by a server restart. "
-                    "Retry the operation to continue."
+                # Task IDs and background asyncio tasks are process-local. With
+                # several uvicorn workers, this socket may simply have landed on
+                # a process that never owned the task while its real owner keeps
+                # indexing on another worker — "unknown here" does NOT mean
+                # "interrupted". The shared snapshot file is the cross-process
+                # evidence: a live stage whose timestamp is still fresh proves
+                # the owner is alive. Fall through to the streaming loop so the
+                # owner's progress drives this socket; only a stale/absent
+                # snapshot is settled as an interrupted orphan.
+                live_stage = stage not in {None, "completed", "error"}
+                snapshot_age = _progress_age_seconds(
+                    initial_progress.get("timestamp") if initial_progress else None
                 )
-                if progress_task_id == expected_task_id and stage not in {
-                    "completed",
-                    "error",
-                }:
-                    progress_tracker.task_id = expected_task_id
-                    progress_tracker.update(
-                        ProgressStage.ERROR,
-                        message=error_message,
-                        error=error_message,
+                task_is_live_elsewhere = live_stage and (
+                    snapshot_age is None or snapshot_age < _LIVE_TASK_FRESHNESS_SECONDS
+                )
+                if task_is_live_elsewhere:
+                    if kb_is_ready:
+                        # The other worker already published a ready version
+                        # but this process cannot learn the outcome; report the
+                        # durable truth instead of a fabricated failure.
+                        await websocket.send_json(
+                            {
+                                "type": "progress",
+                                "data": {
+                                    "kb_name": kb_name,
+                                    "task_id": expected_task_id,
+                                    "stage": "completed",
+                                    "message": "Knowledge base is ready.",
+                                    "progress_percent": 100,
+                                    "timestamp": datetime.now().isoformat(),
+                                },
+                            }
+                        )
+                        return
+                    logger.info(
+                        "Progress socket for task %s landed on a worker that does not own it; "
+                        "following the shared snapshot (age=%ss).",
+                        expected_task_id,
+                        None if snapshot_age is None else round(snapshot_age, 1),
+                    )
+                else:
+                    error_message = (
+                        "Knowledge-base processing was interrupted by a server restart. "
+                        "Retry the operation to continue."
+                    )
+                    if progress_task_id == expected_task_id and stage not in {
+                        "completed",
+                        "error",
+                    }:
+                        progress_tracker.task_id = expected_task_id
+                        progress_tracker.update(
+                            ProgressStage.ERROR,
+                            message=error_message,
+                            error=error_message,
+                            error_code="knowledge_task_interrupted",
+                            retryable=True,
+                        )
+                        initial_progress = progress_tracker.get_progress()
+                    else:
+                        initial_progress = {
+                            "kb_name": kb_name,
+                            "task_id": expected_task_id,
+                            "stage": "error",
+                            "message": error_message,
+                            "error": error_message,
+                            "error_code": "knowledge_task_interrupted",
+                            "retryable": True,
+                            "progress_percent": 0,
+                            "timestamp": datetime.now().isoformat(),
+                        }
+                    get_task_stream_manager().emit_failed(
+                        expected_task_id,
+                        error_message,
                         error_code="knowledge_task_interrupted",
                         retryable=True,
                     )
-                    initial_progress = progress_tracker.get_progress()
-                else:
-                    initial_progress = {
-                        "kb_name": kb_name,
-                        "task_id": expected_task_id,
-                        "stage": "error",
-                        "message": error_message,
-                        "error": error_message,
-                        "error_code": "knowledge_task_interrupted",
-                        "retryable": True,
-                        "progress_percent": 0,
-                        "timestamp": datetime.now().isoformat(),
-                    }
-                get_task_stream_manager().emit_failed(
-                    expected_task_id,
-                    error_message,
-                    error_code="knowledge_task_interrupted",
-                    retryable=True,
-                )
-                await websocket.send_json({"type": "progress", "data": initial_progress})
-                return
+                    await websocket.send_json({"type": "progress", "data": initial_progress})
+                    return
 
-            task_status = str(task_metadata.get("status") or "")
+            task_status = str(task_metadata.get("status") or "") if task_metadata else ""
             if task_status in {"completed", "error", "cancelled"}:
                 is_completed = task_status == "completed"
                 message = (
@@ -4875,6 +4921,53 @@ async def websocket_progress(websocket: WebSocket, kb_name: str):
                                 }
                             )
                             break
+                        # This worker may not own the task (multi-worker
+                        # deployments keep task ids in process memory). While
+                        # the shared snapshot keeps moving, follow it; once it
+                        # has gone stale with no terminal stage, the owner is
+                        # gone and the orphan can be settled.
+                        if not (task_metadata or {}):
+                            latest = progress_tracker.get_progress() or {}
+                            latest_stage = str(latest.get("stage") or "")
+                            latest_age = _progress_age_seconds(latest.get("timestamp"))
+                            stale = latest_age is None or (
+                                latest_age >= _LIVE_TASK_FRESHNESS_SECONDS
+                            )
+                            if latest_stage not in {"completed", "error"} and stale:
+                                error_message = (
+                                    "Knowledge-base processing was interrupted by a "
+                                    "server restart. Retry the operation to continue."
+                                )
+                                progress_tracker.update(
+                                    ProgressStage.ERROR,
+                                    message=error_message,
+                                    error=error_message,
+                                    error_code="knowledge_task_interrupted",
+                                    retryable=True,
+                                )
+                                get_task_stream_manager().emit_failed(
+                                    expected_task_id,
+                                    error_message,
+                                    error_code="knowledge_task_interrupted",
+                                    retryable=True,
+                                )
+                                await websocket.send_json(
+                                    {
+                                        "type": "progress",
+                                        "data": {
+                                            "kb_name": kb_name,
+                                            "task_id": expected_task_id,
+                                            "stage": "error",
+                                            "message": error_message,
+                                            "error": error_message,
+                                            "error_code": "knowledge_task_interrupted",
+                                            "retryable": True,
+                                            "progress_percent": 0,
+                                            "timestamp": datetime.now().isoformat(),
+                                        },
+                                    }
+                                )
+                                break
                     continue
 
             except WebSocketDisconnect:

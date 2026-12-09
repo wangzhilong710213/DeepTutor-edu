@@ -314,3 +314,84 @@ def test_get_info_does_not_reparse_docstore_on_repeat_calls(
     assert info_again["statistics"]["active_match"] is True
     # Cached count + reused version probes: no re-read of the docstore.
     assert len(reads) == parses_after_first_call
+
+
+def test_interrupted_error_with_ready_index_self_heals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fabricated multi-worker interruption must not outlive the facts.
+
+    Progress sockets used to stamp ``knowledge_task_interrupted`` onto a KB
+    whose owning worker was still indexing (task ids are process-local, so the
+    socket could land on a worker that never saw the id). The index then
+    finished and a ready version exists on disk — that disproves the failure,
+    so ``get_info`` reports ``ready`` instead of surfacing a false error banner.
+    """
+    _patch_active_embedding(monkeypatch)
+    manager = KnowledgeBaseManager(base_dir=str(tmp_path))
+    manager.update_kb_status(
+        name="kb-heal",
+        status="error",
+        progress={
+            "stage": "error",
+            "message": "Knowledge-base processing was interrupted by a server restart.",
+            "error_code": "knowledge_task_interrupted",
+            "retryable": True,
+        },
+    )
+    _create_ready_version(tmp_path / "kb-heal")
+
+    info = manager.get_info("kb-heal")
+
+    assert info["status"] == "ready"
+    assert info["progress"] is None
+    assert info["statistics"]["status"] == "ready"
+    assert info["statistics"]["rag_initialized"] is True
+
+
+def test_interrupted_error_without_ready_index_is_not_healed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a ready index the interruption claim stands — nothing disproves it."""
+    _patch_active_embedding(monkeypatch)
+    manager = KnowledgeBaseManager(base_dir=str(tmp_path))
+    manager.update_kb_status(
+        name="kb-still-broken",
+        status="error",
+        progress={
+            "stage": "error",
+            "message": "Knowledge-base processing was interrupted by a server restart.",
+            "error_code": "knowledge_task_interrupted",
+            "retryable": True,
+        },
+    )
+
+    info = manager.get_info("kb-still-broken")
+
+    assert info["status"] == "error"
+    assert info["progress"] is not None
+    assert info["progress"].get("error_code") == "knowledge_task_interrupted"
+
+
+def test_genuine_error_with_ready_version_is_not_healed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Other error codes keep reporting the error even if a version exists."""
+    _patch_active_embedding(monkeypatch)
+    manager = KnowledgeBaseManager(base_dir=str(tmp_path))
+    manager.update_kb_status(
+        name="kb-embed-fail",
+        status="error",
+        progress={
+            "stage": "error",
+            "message": "embedding endpoint failed",
+            "error_code": "graphrag_embedding_endpoint_failed",
+            "retryable": True,
+        },
+    )
+    _create_ready_version(tmp_path / "kb-embed-fail")
+
+    info = manager.get_info("kb-embed-fail")
+
+    assert info["status"] == "error"
+    assert info["progress"].get("error_code") == "graphrag_embedding_endpoint_failed"
