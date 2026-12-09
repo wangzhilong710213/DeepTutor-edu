@@ -1056,7 +1056,7 @@ class QuestionPipeline:
             stream=stream,
             stage=STAGE_QUIZZING,
             iter_meta=iter_meta,
-            max_tokens=REPAIR_MAX_TOKENS,
+            max_tokens=self._budgets["repair"]["max_tokens"],
         )
         raw = step.text or ""
         if step.reasoning_text and not raw.strip():

@@ -1366,3 +1366,125 @@ def test_a_clean_quiz_is_still_reported_successful() -> None:
     assert summary["completed"] == 2
     assert summary["failed"] == 0
     assert summary["success"] is True
+
+
+# ---------------------------------------------------------------------------
+# Reference-answer verification (local edu extension): the step must draw its
+# budget from ``agents.yaml`` — the old module-level ``REPAIR_MAX_TOKENS`` was
+# deleted by the upstream budget refactor (#1318) and left this call site as a
+# NameError that broke every quiz generation.
+# ---------------------------------------------------------------------------
+
+
+def _verify_step_stub(captured: dict[str, Any], payload_json: dict[str, Any]):
+    """Build an async stand-in for ``_run_labeled_step`` recording its kwargs."""
+    from deeptutor.runtime.agentic import LabeledStepResult
+
+    async def _step(**kwargs: Any) -> LabeledStepResult:
+        captured.update(kwargs)
+        return LabeledStepResult(
+            label="FINISH",
+            text=json.dumps(payload_json, ensure_ascii=False),
+        )
+
+    return _step
+
+
+def test_verify_reference_uses_repair_budget_without_name_error(monkeypatch) -> None:
+    """Regression: the verify call used to raise NameError on every numeric quiz."""
+    pipeline = _make_pipeline()
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(
+        pipeline,
+        "_run_labeled_step",
+        _verify_step_stub(
+            captured,
+            {
+                "verified_correct": True,
+                "independent_answer": "4",
+                "reference_answer": "4",
+                "reason": "same",
+            },
+        ),
+    )
+    stream = _StubStreamBus()
+    template = QuizTemplate(
+        question_id="q_num", topic="t", question_type="numeric", difficulty="easy"
+    )
+
+    payload, issues = asyncio.run(
+        pipeline._verify_reference_answer(
+            template=template,
+            payload={"question": "1+3=?", "correct_answer": "4", "explanation": "sum"},
+            stream=stream,  # type: ignore[arg-type]
+            client=object(),
+        )
+    )
+
+    assert issues == []
+    assert payload["correct_answer"] == "4"
+    assert captured["max_tokens"] == pipeline._budgets["repair"]["max_tokens"]
+
+
+def test_verify_reference_adopts_independent_answer_on_mismatch(monkeypatch) -> None:
+    """The verify contract itself must survive the budget fix: mismatch adopted."""
+    pipeline = _make_pipeline()
+    monkeypatch.setattr(
+        pipeline,
+        "_run_labeled_step",
+        _verify_step_stub(
+            {},
+            {
+                "verified_correct": False,
+                "independent_answer": "5",
+                "reference_answer": "4",
+                "reason": "arithmetic error",
+            },
+        ),
+    )
+    template = QuizTemplate(
+        question_id="q_num2", topic="t", question_type="numeric", difficulty="easy"
+    )
+
+    payload, issues = asyncio.run(
+        pipeline._verify_reference_answer(
+            template=template,
+            payload={"question": "1+3=?", "correct_answer": "4", "explanation": "sum"},
+            stream=_StubStreamBus(),  # type: ignore[arg-type]
+            client=object(),
+        )
+    )
+
+    assert payload["correct_answer"] == "5"
+    assert "reference_answer_verified_mismatch" in issues
+
+
+def test_question_pipeline_has_no_undefined_max_token_constants() -> None:
+    """Guard the whole module against another dangling budgets-refactor removal.
+
+    The upstream move of per-stage budgets into ``agents.yaml`` deleted the
+    ``*_MAX_TOKENS`` constants; a call site left behind fails only at runtime,
+    on specific question types. Walk every reference and require a definition.
+    """
+    import ast
+    import inspect
+
+    from deeptutor.agents.question import pipeline as question_pipeline
+
+    tree = ast.parse(inspect.getsource(question_pipeline))
+    defined = {
+        target.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+    referenced = {
+        node.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name)
+        and isinstance(node.ctx, ast.Load)
+        and node.id.endswith("_MAX_TOKENS")
+    }
+
+    assert referenced - defined == set()
